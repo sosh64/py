@@ -10,12 +10,12 @@ CLIENT_SECRET = os.environ.get("CLIENT_SECRET")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 
 # Your pre-filled server and user details
-REDIRECT_URI = "https://onrender.com"
+REDIRECT_URI = "https://" + "https://onrender.com"
 GUILD_ID = "1581346989705007174"
 VERIFIED_ROLE_ID = "1581347569240383680"
 YOUR_USER_ID = "1444050755173748898"
 
-API_BASE = "https://discord.com"
+API_BASE = "https://" + "https://discord.com"
 
 @app.route("/")
 def home():
