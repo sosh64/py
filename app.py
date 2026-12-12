@@ -1,5 +1,6 @@
 import os
 import time
+import traceback
 import secrets
 from urllib.parse import urlencode
 
@@ -13,6 +14,10 @@ if not SECRET:
         "FLASK_SECRET must be set in the environment. "
         "Sessions cannot work without a stable, shared secret key."
     )
+
+# When true, unhandled exceptions are shown on the error page (debugging aid).
+# Always unset in production once things work.
+SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 
 app = Flask(__name__)
 app.secret_key = SECRET
@@ -60,6 +65,14 @@ PAGE_STYLE = """
     .warning { color: #faa61a; }
     .error   { color: #ed4245; }
     .emoji   { font-size: 60px; }
+    pre.traceback {
+        text-align: left;
+        white-space: pre-wrap;
+        font-size: 14px;
+        background: #1e1f22;
+        padding: 12px;
+        border-radius: 8px;
+    }
 </style>
 """
 
@@ -84,7 +97,15 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     """Make a Discord API request, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
     for attempt in range(max_retries + 1):
-        res = req.request(method, url, **kwargs)
+        try:
+            res = req.request(method, url, **kwargs)
+        except requests.RequestException:
+            # Network hiccup (timeout / connection error) — retry instead of
+            # letting it bubble up to the generic 500 handler.
+            if attempt == max_retries:
+                raise
+            time.sleep(1.5)
+            continue
         if res.status_code == 429:
             try:
                 retry_after = float(res.json().get("retry_after", 1))
@@ -278,8 +299,16 @@ def callback():
             status_class="success",
         )
 
-    except Exception:
+    except Exception as exc:
         app.logger.exception("Unhandled error in callback")
+
+        if SHOW_ERRORS:
+            # Debug mode: surface the traceback right on the page
+            detail = f'<pre class="traceback">{traceback.format_exc()}</pre>'
+            message = f"Internal error: <code>{type(exc).__name__}</code>"
+            return page("Something went wrong", "❌", message,
+                        extra=detail, status_class="error"), 500
+
         return page("Something went wrong", "❌", "Internal error. Please try verifying again.",
                     status_class="error"), 500
 
