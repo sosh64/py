@@ -25,6 +25,53 @@ YOUR_USER_ID = "1444050755173748898"
 
 req = requests.Session()
 
+# ---------- Shared page styling ----------
+PAGE_STYLE = """
+<style>
+    body {
+        background: #23272a;
+        color: #ffffff;
+        font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        min-height: 100vh;
+        margin: 0;
+    }
+    .box {
+        text-align: center;
+        padding: 50px 60px;
+        border-radius: 16px;
+        background: #2f3136;
+        box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+        max-width: 600px;
+    }
+    h1 { font-size: 42px; margin: 0 0 18px 0; }
+    p  { font-size: 26px; margin: 10px 0; line-height: 1.5; }
+    .success { color: #57f287; }
+    .warning { color: #faa61a; }
+    .error   { color: #ed4245; }
+    .emoji   { font-size: 60px; }
+</style>
+"""
+
+def page(title, emoji, message, extra="", status_class=""):
+    return f"""
+<!DOCTYPE html>
+<html>
+<head><title>{title}</title>{PAGE_STYLE}</head>
+<body>
+    <div class="box">
+        <div class="emoji">{emoji}</div>
+        <h1>{title}</h1>
+        <p class="{status_class}">{message}</p>
+        {extra}
+    </div>
+</body>
+</html>
+"""
+
+# ---------- Rate limit helper ----------
 def discord_request(method, url, *, max_retries=3, **kwargs):
     """Make a Discord API request, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
@@ -62,9 +109,10 @@ def fetch_all_guilds(user_headers):
         after = page[-1]["id"]
     return guilds, None
 
+# ---------- Routes ----------
 @app.route("/")
 def home():
-    return "Verification server is running."
+    return page("Verification Server", "🛡️", "Verification server is running.")
 
 @app.route("/verify")
 def verify():
@@ -86,15 +134,18 @@ def callback():
         code = request.args.get("code")
         state = request.args.get("state")
         if not code:
-            return "Missing code. Click the Verify button in Discord again.", 400
+            return page("Almost there", "⚠️", "Missing code. Click the Verify button in Discord again.",
+                        status_class="warning"), 400
 
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
-            return "Server misconfigured: missing environment variables.", 500
+            return page("Setup Error", "⚙️", "Server misconfigured: missing environment variables.",
+                        status_class="error"), 500
 
         # CSRF check: the state we generated must match what Discord sent back
         saved_state = session.pop("oauth_state", None)
         if not saved_state or saved_state != state:
-            return "Invalid verification session. Click Verify in Discord again.", 400
+            return page("Session expired", "🔄", "Invalid verification session. Click Verify in Discord again.",
+                        status_class="warning"), 400
 
         # 1. Exchange code for user token
         token_res = discord_request(
@@ -112,7 +163,8 @@ def callback():
         if token_res.status_code != 200:
             # Don't echo the raw API response to the visitor (may hint at secrets)
             app.logger.error("Token exchange failed: %s", token_res.text)
-            return "Token exchange failed. Please try verifying again.", 400
+            return page("Hmm...", "❌", "Token exchange failed. Please try verifying again.",
+                        status_class="error"), 400
 
         access_token = token_res.json().get("access_token")
         user_headers = {"Authorization": f"Bearer {access_token}"}
@@ -127,7 +179,8 @@ def callback():
                 user_res.text,
                 guild_err.text if guild_err is not None else "n/a",
             )
-            return "Could not fetch your Discord profile. Please try again.", 400
+            return page("Hmm...", "❌", "Could not fetch your Discord profile. Please try again.",
+                        status_class="error"), 400
 
         user = user_res.json()
         user_id = user.get("id")
@@ -143,11 +196,13 @@ def callback():
             json={"recipient_id": YOUR_USER_ID},
         )
         if dm_res.status_code != 200:
-            return (
-                f"DM Open Failed ({dm_res.status_code}) — make sure you share a "
+            app.logger.error("DM open failed: %s", dm_res.text)
+            return page(
+                "DM Failed", "📨",
+                f"Could not open a DM ({dm_res.status_code}) — make sure you share a "
                 "server with the bot and Server DMs are not disabled.",
-                400,
-            )
+                status_class="error",
+            ), 400
 
         dm_channel_id = dm_res.json().get("id")
 
@@ -178,7 +233,8 @@ def callback():
             )
             if msg_res.status_code != 200:
                 app.logger.error("DM send failed: %s", msg_res.text)
-                return "Could not deliver the verification message.", 500
+                return page("Delivery failed", "❌", "Could not deliver the verification message.",
+                            status_class="error"), 500
             time.sleep(0.5)  # stay well under the message-send rate limit
 
         # 4. Assign the Verified role (only works if the user is already a
@@ -191,17 +247,19 @@ def callback():
         role_note = ""
         if role_res.status_code not in (200, 204):
             app.logger.error("Role add failed: %s", role_res.text)
-            role_note = "<p>Note: role could not be assigned automatically.</p>"
+            role_note = '<p class="warning">Note: role could not be assigned automatically.</p>'
 
-        return (
-            "<h1>Verification complete!</h1>"
-            f"{role_note}"
-            "<p>You can now close this tab and return to Discord.</p>"
+        return page(
+            "Verification complete!", "✅",
+            f"You're verified as <b>{username}</b>. You can now close this tab and return to Discord.",
+            extra=role_note,
+            status_class="success",
         )
 
     except Exception:
         app.logger.exception("Unhandled error in callback")
-        return "Internal error. Please try verifying again.", 500
+        return page("Something went wrong", "❌", "Internal error. Please try verifying again.",
+                    status_class="error"), 500
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
