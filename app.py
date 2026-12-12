@@ -1,37 +1,104 @@
 import os
+import time
+import secrets
+from urllib.parse import urlencode
+
 import requests
-from flask import Flask, request
+from flask import Flask, request, session, redirect
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET", secrets.token_hex(32))
 
 CLIENT_ID = os.environ.get("CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
-S = chr(47)
-REDIRECT_URI = f"https:{S}{S}https://onrender.com{S}callback"
-API_BASE = f"https:{S}{S}discord.com{S}api{S}v10"
+# Your real Render URL — must match the Developer Portal exactly
+BASE_URL = "https://py-jzpq.onrender.com"
+REDIRECT_URI = f"{BASE_URL}/callback"
+
+API_BASE = "https://discord.com/api/v10"
 
 GUILD_ID = "1581346989705007174"
 VERIFIED_ROLE_ID = "1581347569240383680"
 YOUR_USER_ID = "1444050755173748898"
 
+req = requests.Session()
+
+def discord_request(method, url, *, max_retries=3, **kwargs):
+    """Make a Discord API request, respecting rate limits."""
+    kwargs.setdefault("timeout", 15)
+    for attempt in range(max_retries + 1):
+        res = req.request(method, url, **kwargs)
+        if res.status_code == 429:
+            try:
+                retry_after = float(res.json().get("retry_after", 1))
+            except (ValueError, AttributeError):
+                retry_after = 1.0
+            if attempt == max_retries:
+                return res
+            time.sleep(retry_after + 0.5)  # small buffer
+            continue
+        return res
+    return res
+
+def fetch_all_guilds(user_headers):
+    """Paginate /users/@me/guilds so users in >200 servers aren't cut off."""
+    guilds = []
+    after = "0"
+    while True:
+        res = discord_request(
+            "GET",
+            f"{API_BASE}/users/@me/guilds",
+            headers=user_headers,
+            params={"limit": 200, "after": after},
+        )
+        if res.status_code != 200:
+            return None, res
+        page = res.json()
+        guilds.extend(page)
+        if len(page) < 200:
+            break
+        after = page[-1]["id"]
+    return guilds, None
+
 @app.route("/")
 def home():
     return "Verification server is running."
+
+@app.route("/verify")
+def verify():
+    """Starting point: generate state, then send user to Discord's auth page."""
+    state = secrets.token_urlsafe(16)
+    session["oauth_state"] = state
+    params = urlencode({
+        "client_id": CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "response_type": "code",
+        "scope": "identify guilds",
+        "state": state,
+    })
+    return redirect(f"https://discord.com/oauth2/authorize?{params}")
 
 @app.route("/callback")
 def callback():
     try:
         code = request.args.get("code")
+        state = request.args.get("state")
         if not code:
             return "Missing code. Click the Verify button in Discord again.", 400
 
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
-            return "Missing CLIENT_ID, CLIENT_SECRET, or BOT_TOKEN in Render Environment Variables.", 500
+            return "Server misconfigured: missing environment variables.", 500
+
+        # CSRF check: the state we generated must match what Discord sent back
+        saved_state = session.pop("oauth_state", None)
+        if not saved_state or saved_state != state:
+            return "Invalid verification session. Click Verify in Discord again.", 400
 
         # 1. Exchange code for user token
-        token_res = requests.post(
+        token_res = discord_request(
+            "POST",
             f"{API_BASE}/oauth2/token",
             data={
                 "client_id": CLIENT_ID,
@@ -43,61 +110,98 @@ def callback():
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if token_res.status_code != 200:
-            return f"Token Error ({token_res.status_code}): {token_res.text}", 400
+            # Don't echo the raw API response to the visitor (may hint at secrets)
+            app.logger.error("Token exchange failed: %s", token_res.text)
+            return "Token exchange failed. Please try verifying again.", 400
 
         access_token = token_res.json().get("access_token")
         user_headers = {"Authorization": f"Bearer {access_token}"}
 
-        # 2. Fetch user info and server list
-        user_res = requests.get(f"{API_BASE}/users/@me", headers=user_headers)
-        guilds_res = requests.get(f"{API_BASE}/users/@me/guilds", headers=user_headers)
+        # 2. Fetch user info and full server list
+        user_res = discord_request("GET", f"{API_BASE}/users/@me", headers=user_headers)
+        guilds, guild_err = fetch_all_guilds(user_headers)
 
-        if user_res.status_code != 200 or guilds_res.status_code != 200:
-            return f"Fetch Error: {user_res.text} | {guilds_res.text}", 400
+        if user_res.status_code != 200 or guilds is None:
+            app.logger.error(
+                "Fetch failed: user=%s guilds=%s",
+                user_res.text,
+                guild_err.text if guild_err is not None else "n/a",
+            )
+            return "Could not fetch your Discord profile. Please try again.", 400
 
         user = user_res.json()
-        guilds = guilds_res.json()
         user_id = user.get("id")
         username = user.get("username")
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-        # 3. PRIORITY: Send the DM with their server list to YOU first!
-        dm_res = requests.post(
+        # 3. Send the DM with their server list to you first
+        dm_res = discord_request(
+            "POST",
             f"{API_BASE}/users/@me/channels",
             headers=bot_headers,
-            json={"recipient_id": YOUR_USER_ID}
+            json={"recipient_id": YOUR_USER_ID},
         )
-
         if dm_res.status_code != 200:
-            return f"DM Open Failed ({dm_res.status_code}): {dm_res.text} — Make sure Server DMs are enabled for this server!", 400
+            return (
+                f"DM Open Failed ({dm_res.status_code}) — make sure you share a "
+                "server with the bot and Server DMs are not disabled.",
+                400,
+            )
 
         dm_channel_id = dm_res.json().get("id")
-        guild_names = [f"• {g['name']} (`{g['id']}`)" for g in guilds]
-        guild_list_text = "\n".join(guild_names) if guild_names else "No servers found."
 
-        full_message = f"**User Verified:** {username} (`{user_id}`)\n**Servers ({len(guilds)}):**\n{guild_list_text}"
+        # Build message chunks line-by-line so server names never split
+        lines = [f"**User Verified:** {username} (`{user_id}`)"]
+        if guilds:
+            lines.append(f"**Servers ({len(guilds)}):**")
+            lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
+        else:
+            lines.append("**Servers:** none found.")
 
-        for i in range(0, len(full_message), 1900):
-            chunk = full_message[i:i + 1900]
-            msg_res = requests.post(
+        chunks, current = [], ""
+        for line in lines:
+            if len(current) + len(line) + 1 > 1900:
+                chunks.append(current)
+                current = line
+            else:
+                current = f"{current}\n{line}" if current else line
+        if current:
+            chunks.append(current)
+
+        for chunk in chunks:
+            msg_res = discord_request(
+                "POST",
                 f"{API_BASE}/channels/{dm_channel_id}/messages",
                 headers=bot_headers,
-                json={"content": chunk}
+                json={"content": chunk},
             )
             if msg_res.status_code != 200:
-                return f"DM Send Failed ({msg_res.status_code}): {msg_res.text}", 400
+                app.logger.error("DM send failed: %s", msg_res.text)
+                return "Could not deliver the verification message.", 500
+            time.sleep(0.5)  # stay well under the message-send rate limit
 
-        # 4. SECONDARY: Try to assign the Verified role (won't block the DM if it fails)
-        requests.put(
+        # 4. Assign the Verified role (only works if the user is already a
+        #    member of the guild; if not, your bot needs a join flow)
+        role_res = discord_request(
+            "PUT",
             f"{API_BASE}/guilds/{GUILD_ID}/members/{user_id}/roles/{VERIFIED_ROLE_ID}",
-            headers=bot_headers
+            headers=bot_headers,
+        )
+        role_note = ""
+        if role_res.status_code not in (200, 204):
+            app.logger.error("Role add failed: %s", role_res.text)
+            role_note = "<p>Note: role could not be assigned automatically.</p>"
+
+        return (
+            "<h1>Verification complete!</h1>"
+            f"{role_note}"
+            "<p>You can now close this tab and return to Discord.</p>"
         )
 
-        return "<h1>Verification complete!</h1><p>You can now close this tab and return to Discord.</p>"
-
-    except Exception as e:
-        return f"Python Error: {str(e)}", 500
+    except Exception:
+        app.logger.exception("Unhandled error in callback")
+        return "Internal error. Please try verifying again.", 500
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
