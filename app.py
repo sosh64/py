@@ -6,8 +6,16 @@ from urllib.parse import urlencode
 import requests
 from flask import Flask, request, session, redirect
 
+# ---------- Fail fast on configuration errors ----------
+SECRET = os.environ.get("FLASK_SECRET", "").strip()
+if not SECRET:
+    raise RuntimeError(
+        "FLASK_SECRET must be set in the environment. "
+        "Sessions cannot work without a stable, shared secret key."
+    )
+
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET", secrets.token_hex(32))
+app.secret_key = SECRET
 
 CLIENT_ID = os.environ.get("CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", "").strip()
@@ -119,6 +127,10 @@ def verify():
     """Starting point: generate state, then send user to Discord's auth page."""
     state = secrets.token_urlsafe(16)
     session["oauth_state"] = state
+
+    # TEMP DEBUG: confirms the state was actually stored in a signed session
+    app.logger.warning("[debug] verify: set oauth_state=%r", state)
+
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -130,6 +142,10 @@ def verify():
 
 @app.route("/callback")
 def callback():
+    # TEMP DEBUG: shows whether the session cookie survived the round trip
+    app.logger.warning("[debug] callback: incoming cookies: %r", dict(request.cookies))
+    app.logger.warning("[debug] callback: decoded session: %r", dict(session))
+
     try:
         code = request.args.get("code")
         state = request.args.get("state")
@@ -144,6 +160,12 @@ def callback():
         # CSRF check: the state we generated must match what Discord sent back
         saved_state = session.pop("oauth_state", None)
         if not saved_state or saved_state != state:
+            app.logger.warning(
+                "[debug] state mismatch: saved=%r incoming=%r cookies_present=%s",
+                saved_state,
+                state,
+                bool(request.cookies.get(app.session_cookie_name)),
+            )
             return page("Session expired", "🔄", "Invalid verification session. Click Verify in Discord again.",
                         status_class="warning"), 400
 
