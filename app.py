@@ -181,11 +181,12 @@ def callback():
         # CSRF check: the state we generated must match what Discord sent back
         saved_state = session.pop("oauth_state", None)
         if not saved_state or saved_state != state:
+            session_cookie_name = app.config.get("SESSION_COOKIE_NAME", "session")
             app.logger.warning(
-                "[debug] state mismatch: saved=%r incoming=%r cookies_present=%s",
+                "[debug] state mismatch: saved=%r incoming=%r cookie_sent=%s",
                 saved_state,
                 state,
-                bool(request.cookies.get(app.session_cookie_name)),
+                bool(request.cookies.get(session_cookie_name)),
             )
             return page("Session expired", "🔄", "Invalid verification session. Click Verify in Discord again.",
                         status_class="warning"), 400
