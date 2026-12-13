@@ -21,6 +21,11 @@ if not SECRET:
 # Always unset in production once things work.
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 
+# Set this in Render environment to your Cloudflare Worker URL, e.g.
+# TOKEN_RELAY_URL=https://your-worker.your-subdomain.workers.dev
+# If unset, falls back to calling Discord directly.
+TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
+
 app = Flask(__name__)
 app.secret_key = SECRET  # kept for completeness; flow no longer relies on cookies
 
@@ -33,6 +38,7 @@ BASE_URL = "https://py-jzpq.onrender.com"
 REDIRECT_URI = f"{BASE_URL}/callback"
 
 API_BASE = "https://discord.com/api/v10"
+TOKEN_URL = f"{TOKEN_RELAY_URL}/token" if TOKEN_RELAY_URL else f"{API_BASE}/oauth2/token"
 
 GUILD_ID = "1581346989705007174"
 VERIFIED_ROLE_ID = "1581347569240383680"
@@ -44,8 +50,6 @@ STATE_MAX_AGE = 600  # seconds a verify link stays valid
 MAX_429_WAIT = 25    # max seconds to sleep on a single 429 inside a request
 
 # Discord requires a descriptive User-Agent on all API requests.
-# Mirroring the style used by common Discord libraries helps avoid
-# Cloudflare challenge pages.
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 
 # ---------- Stateless signed OAuth state (no cookies needed) ----------
@@ -222,15 +226,14 @@ def verify():
 
 @app.route("/diag")
 def diag():
-    """TEMP DEBUG: tests whether Render's egress can reach Discord's token endpoint.
+    """TEMP DEBUG: tests whether the token endpoint path works (via relay if set).
 
-    Sends the same request shape the real flow uses, but with DUMMY credentials —
-    no secrets are exposed. A healthy Discord returns JSON with an OAuth error;
-    a Cloudflare challenge returns HTML.
+    Sends DUMMY credentials — no secrets are exposed. A healthy path returns
+    JSON with an OAuth error; a Cloudflare challenge returns HTML.
     """
     try:
         res = req.post(
-            f"{API_BASE}/oauth2/token",
+            TOKEN_URL,
             data={
                 "client_id": "000000000000000000",
                 "client_secret": "dummy_secret_for_diagnostic",
@@ -249,6 +252,7 @@ def diag():
         server = res.headers.get("Server", "?")
         cf_ray = res.headers.get("CF-Ray", "-")
         return jsonify(
+            via=TOKEN_URL,
             status=res.status_code,
             content_type=content_type,
             server=server,
@@ -280,10 +284,12 @@ def callback():
                    "Click the Verify button in Discord again.")
             return page("Link expired", "🔄", msg, status_class="warning"), 400
 
-        # 1. Exchange code for user token
+        # 1. Exchange code for user token — through the Cloudflare Worker relay
+        #    if TOKEN_RELAY_URL is set, so the request doesn't originate from
+        #    Render's shared (rate-limited) egress IPs.
         token_res = discord_request(
             "POST",
-            f"{API_BASE}/oauth2/token",
+            TOKEN_URL,
             data={
                 "client_id": CLIENT_ID,
                 "client_secret": CLIENT_SECRET,
