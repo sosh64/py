@@ -44,8 +44,9 @@ STATE_MAX_AGE = 600  # seconds a verify link stays valid
 MAX_429_WAIT = 25    # max seconds to sleep on a single 429 inside a request
 
 # Discord requires a descriptive User-Agent on all API requests.
-# Without one, responses can be blocked or replaced by Cloudflare challenges.
-USER_AGENT = "VerificationBot (https://py-jzpq.onrender.com, 1.0)"
+# Mirroring the style used by common Discord libraries helps avoid
+# Cloudflare challenge pages.
+USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 
 # ---------- Stateless signed OAuth state (no cookies needed) ----------
 def make_state():
@@ -142,11 +143,22 @@ def _429_wait_seconds(res):
         delay = 2.0
     return min(delay, MAX_429_WAIT)
 
+def log_blocked_response(res, label):
+    """Log enough of a non-JSON response to identify who blocked us."""
+    server = res.headers.get("Server", "?")
+    cf_ray = res.headers.get("CF-Ray", "-")
+    body_head = res.text[:300].replace("\n", " ")
+    app.logger.error(
+        "%s: status=%s server=%s cf-ray=%s body[:300]=%r",
+        label, res.status_code, server, cf_ray, body_head,
+    )
+
 def discord_request(method, url, *, max_retries=3, **kwargs):
     """Make a Discord API request with a proper User-Agent, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
     headers = dict(kwargs.get("headers") or {})
     headers.setdefault("User-Agent", USER_AGENT)
+    headers.setdefault("Accept", "application/json")
     kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
         try:
@@ -160,10 +172,7 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
             continue
         if res.status_code == 429:
             if attempt == max_retries:
-                app.logger.error(
-                    "Still rate-limited (429) after %s tries on %s %s",
-                    max_retries + 1, method, url,
-                )
+                log_blocked_response(res, "Still rate-limited (429)")
                 return res
             delay = _429_wait_seconds(res)
             app.logger.warning("429 on %s %s — waiting %.1fs", method, url, delay)
@@ -250,8 +259,7 @@ def callback():
             body = token_res.text
             # Cloudflare/HTML bodies mean the request was blocked, not an OAuth error
             if "<html" in body.lower() or "cloudflare" in body.lower():
-                app.logger.error("Token exchange BLOCKED (non-JSON response, status %s)",
-                                 token_res.status_code)
+                log_blocked_response(token_res, "Token exchange BLOCKED (non-JSON response)")
             else:
                 app.logger.error("Token exchange failed (status %s): %s",
                                  token_res.status_code, body[:500])
