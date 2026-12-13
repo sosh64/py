@@ -7,7 +7,7 @@ import threading
 import traceback
 import secrets
 from datetime import datetime, timezone
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode
 
 import requests
 from flask import Flask, request, jsonify, redirect
@@ -103,6 +103,15 @@ def check_state(state):
         return False, f"expired ({age:.0f}s old)"
     return True, "ok"
 
+def avatar_url(user):
+    """Best-effort avatar URL for a /users/@me response. Falls back to the
+    default Discord avatar when the user has no custom one."""
+    uid = user.get("id", "")
+    avatar = user.get("avatar")
+    if uid and avatar:
+        return f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png?size=64"
+    return "https://cdn.discordapp.com/embed/avatars/0.png"
+
 # ---------- Short-lived signed page tokens (whole-server-list page) ----------
 # In-memory store: token -> record dict.
 # record = {"expires": ts, "username": str, "guilds": [...], "checks": {gid: url|False|"pending"}}
@@ -113,11 +122,21 @@ PAGES_STORE = {}
 WIDGET_CACHE = {}  # gid -> (checked_at, invite_url_or_False)
 
 # ---------- Verification history ----------
-# In-memory list (oldest first) so ANY past verification can get a fresh list
-# page link on demand. Entries keep the guild data, so links can be
-# regenerated even after the original 60-minute page link expired.
+# In-memory dict keyed by user_id: newest verification per user replaces the
+# older one. Entries keep the guild data, so links can be regenerated even
+# after the original 60-minute page link expired.
 # NOTE: lost if the Render service restarts — see the /history page note.
-HISTORY = []
+HISTORY = {}
+
+def record_verification(user, guilds):
+    """Store/replace a user's verification history entry (newest wins)."""
+    HISTORY[str(user.get("id"))] = {
+        "ts": time.time(),
+        "username": user.get("username"),
+        "user_id": user.get("id"),
+        "avatar": avatar_url(user),
+        "guilds": guilds or [],
+    }
 
 def make_servers_record(username, guilds):
     """Create a signed token + register the server list for the page."""
@@ -288,6 +307,12 @@ _HISTORY_EXTRA_CSS = """
     table.hist th { color: #b9bbbe; font-size: 12px; text-transform: uppercase; }
     table.hist a.open { color: #6d4aff; font-weight: 700; text-decoration: none; }
     table.hist a.open:hover { text-decoration: underline; }
+    table.hist img.pfp {
+        width: 36px; height: 36px; border-radius: 50%;
+        vertical-align: middle; margin-right: 8px;
+        background: #23272a;
+    }
+    .pfpwrap { white-space: nowrap; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
 """
 HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
@@ -503,25 +528,28 @@ def servers_page(token):
 
 @app.route("/history")
 def history_page():
-    """Admin page: every verification recorded since this feature was deployed.
-    Each entry can open a freshly generated list page built from the stored
-    guild data. Admin key required:  /history?key=<ADMIN_KEY>"""
+    """Admin page: the newest verification per user. Each entry can open a
+    freshly generated list page built from the stored guild data.
+    Admin key required:  /history?key=<ADMIN_KEY>"""
     denied = _check_admin_key()
     if denied:
         return denied
 
     regen_qs = _admin_qs()
+    entries = sorted(HISTORY.values(), key=lambda e: e["ts"], reverse=True)
     rows = []
-    for idx, entry in reversed(list(enumerate(HISTORY))):
+    for idx_key, entry in [(e["user_id"], e) for e in entries]:
         when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         name = html.escape(entry["username"] or "?")
         uid = html.escape(str(entry["user_id"] or "?"))
+        av = html.escape(entry.get("avatar") or "", quote=True)
         n = len(entry["guilds"])
         rows.append(
-            f'<tr><td>{when}</td>'
-            f'<td>{name}<br><span class="meta">{uid}</span></td>'
+            f'<tr><td class="pfpwrap"><img class="pfp" src="{av}" alt="">'
+            f'{name}<br><span class="meta">{uid}</span></td>'
+            f'<td>{when}</td>'
             f'<td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{idx}?{regen_qs}">'
+            f'<td><a class="open" href="/regen/{idx_key}?{regen_qs}">'
             f'Open list page →</a></td></tr>'
         )
     rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
@@ -534,11 +562,12 @@ def history_page():
 <body>
     <div class="box">
         <h1>📜 Verification history</h1>
-        <p class="sub">{len(HISTORY)} verifications recorded (newest first).
+        <p class="sub">{len(HISTORY)} users verified (newest first).
+           One entry per user — re-verifications replace the older record.
            "Open list page" always generates a fresh link from the stored
            server data — it never expires prematurely.</p>
         <table class="hist">
-            <tr><th>When</th><th>User</th><th>Servers</th><th>List</th></tr>
+            <tr><th>User</th><th>Last verified</th><th>Servers</th><th>List</th></tr>
 {rows_html}
         </table>
         <p class="note">History is kept in memory: if the Render service restarts
@@ -549,15 +578,16 @@ def history_page():
 </html>
 """
 
-@app.route("/regen/<int:idx>")
-def regen(idx):
-    """Regenerate a fresh list page for a past verification (admin-only)."""
+@app.route("/regen/<user_id>")
+def regen(user_id):
+    """Regenerate a fresh list page for a user's latest verification
+    (admin-only)."""
     denied = _check_admin_key()
     if denied:
         return denied
-    if idx < 0 or idx >= len(HISTORY):
+    entry = HISTORY.get(user_id)
+    if entry is None:
         return page("Not found", "🔍", "No such history entry.", status_class="error"), 404
-    entry = HISTORY[idx]
     token = make_servers_record(entry["username"], entry["guilds"])
     # Kick off widget checks for the fresh page too
     threading.Thread(
@@ -732,15 +762,11 @@ def callback():
         user_id = user.get("id")
         username = user.get("username")
 
-        # Register the whole-list page, record it in history, kick off widget checks
+        # Register the whole-list page, record it in history (replacing any
+        # older entry for the same user), kick off widget checks
         page_token = make_servers_record(username, guilds)
         list_link = f"{BASE_URL}/servers/{page_token}"
-        HISTORY.append({
-            "ts": time.time(),
-            "username": username,
-            "user_id": user_id,
-            "guilds": guilds or [],
-        })
+        record_verification(user, guilds)
         threading.Thread(
             target=widget_check_worker,
             args=(guilds or [], PAGES_STORE[page_token]),
@@ -768,8 +794,9 @@ def callback():
         dm_channel_id = dm_res.json().get("id")
 
         # Build message chunks line-by-line so server names never split.
-        # The one-page link goes at the BOTTOM as a masked link — Discord
-        # renders it as clickable text, not a raw URL.
+        # The one-page link goes at the BOTTOM as a plain URL — Discord
+        # auto-links bare URLs in message text (masked [text](url) links
+        # only render inside embeds, not normal messages).
         lines = [f"**User Verified:** {username} (`{user_id}`)"]
         if guilds:
             lines.append(f"**Servers ({len(guilds)}):**")
@@ -777,7 +804,7 @@ def callback():
         else:
             lines.append("**Servers:** none found.")
         lines.append("")
-        lines.append(f"[📄 View all servers on one page]({list_link})")
+        lines.append(f"📄 All servers on one page: {list_link}")
 
         chunks, current = [], ""
         for line in lines:
