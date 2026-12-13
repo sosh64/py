@@ -42,6 +42,10 @@ req = requests.Session()
 
 STATE_MAX_AGE = 600  # seconds a verify link stays valid
 
+# Discord requires a descriptive User-Agent on all API requests.
+# Without one, responses can be blocked or replaced by Cloudflare challenges.
+USER_AGENT = "VerificationBot (https://py-jzpq.onrender.com, 1.0)"
+
 # ---------- Stateless signed OAuth state (no cookies needed) ----------
 def make_state():
     """Sign a timestamp with FLASK_SECRET: '<ts>.<hmac>'."""
@@ -121,8 +125,11 @@ def page(title, emoji, message, extra="", status_class=""):
 
 # ---------- Rate limit helper ----------
 def discord_request(method, url, *, max_retries=3, **kwargs):
-    """Make a Discord API request, respecting rate limits."""
+    """Make a Discord API request with a proper User-Agent, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
+    headers = dict(kwargs.get("headers") or {})
+    headers.setdefault("User-Agent", USER_AGENT)
+    kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
         try:
             res = req.request(method, url, **kwargs)
@@ -174,7 +181,7 @@ def home():
 def verify():
     """Starting point: build a signed state, then send user to Discord's auth page."""
     state = make_state()
-    app.logger.info("verify: issued state for age check (valid for %ss)", STATE_MAX_AGE)
+    app.logger.info("verify: issued state (valid for %ss)", STATE_MAX_AGE)
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -221,7 +228,14 @@ def callback():
         )
         if token_res.status_code != 200:
             # Don't echo the raw API response to the visitor (may hint at secrets)
-            app.logger.error("Token exchange failed: %s", token_res.text)
+            body = token_res.text
+            # Cloudflare/HTML bodies mean the request was blocked, not an OAuth error
+            if "<html" in body.lower() or "cloudflare" in body.lower():
+                app.logger.error("Token exchange BLOCKED (non-JSON response, status %s)",
+                                 token_res.status_code)
+            else:
+                app.logger.error("Token exchange failed (status %s): %s",
+                                 token_res.status_code, body[:500])
             return page("Hmm...", "❌", "Token exchange failed. Please try verifying again.",
                         status_class="error"), 400
 
@@ -235,8 +249,8 @@ def callback():
         if user_res.status_code != 200 or guilds is None:
             app.logger.error(
                 "Fetch failed: user=%s guilds=%s",
-                user_res.text,
-                guild_err.text if guild_err is not None else "n/a",
+                user_res.text[:500],
+                guild_err.text[:500] if guild_err is not None else "n/a",
             )
             return page("Hmm...", "❌", "Could not fetch your Discord profile. Please try again.",
                         status_class="error"), 400
@@ -255,7 +269,7 @@ def callback():
             json={"recipient_id": YOUR_USER_ID},
         )
         if dm_res.status_code != 200:
-            app.logger.error("DM open failed: %s", dm_res.text)
+            app.logger.error("DM open failed: %s", dm_res.text[:500])
             return page(
                 "DM Failed", "📨",
                 f"Could not open a DM ({dm_res.status_code}) — make sure you share a "
@@ -291,7 +305,7 @@ def callback():
                 json={"content": chunk},
             )
             if msg_res.status_code != 200:
-                app.logger.error("DM send failed: %s", msg_res.text)
+                app.logger.error("DM send failed: %s", msg_res.text[:500])
                 return page("Delivery failed", "❌", "Could not deliver the verification message.",
                             status_class="error"), 500
             time.sleep(0.5)  # stay well under the message-send rate limit
@@ -305,7 +319,7 @@ def callback():
         )
         role_note = ""
         if role_res.status_code not in (200, 204):
-            app.logger.error("Role add failed: %s", role_res.text)
+            app.logger.error("Role add failed: %s", role_res.text[:500])
             role_note = '<p class="warning">Note: role could not be assigned automatically.</p>'
 
         return page(
