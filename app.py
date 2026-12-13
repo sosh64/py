@@ -17,13 +17,19 @@ if not SECRET:
         "It signs the OAuth state — verification cannot work without it."
     )
 
+RELAY_SECRET = os.environ.get("RELAY_SECRET", "").strip()
+if not RELAY_SECRET:
+    raise RuntimeError(
+        "RELAY_SECRET must be set in the environment. "
+        "It authenticates requests to the Cloudflare token relay."
+    )
+
 # When true, unhandled exceptions are shown on the error page (debugging aid).
 # Always unset in production once things work.
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 
-# Set this in Render environment to your Cloudflare Worker URL, e.g.
-# TOKEN_RELAY_URL=https://your-worker.your-subdomain.workers.dev
-# If unset, falls back to calling Discord directly.
+# Your Cloudflare Worker relay URL, e.g.
+# TOKEN_RELAY_URL=https://odd-mouse-2851.giegoques.workers.dev
 TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
 
 app = Flask(__name__)
@@ -245,6 +251,7 @@ def diag():
                 "Content-Type": "application/x-www-form-urlencoded",
                 "User-Agent": USER_AGENT,
                 "Accept": "application/json",
+                "X-Relay-Secret": RELAY_SECRET,
             },
             timeout=15,
         )
@@ -297,7 +304,10 @@ def callback():
                 "code": code,
                 "redirect_uri": REDIRECT_URI,
             },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Relay-Secret": RELAY_SECRET,
+            },
         )
         if token_res.status_code != 200:
             body = token_res.text
