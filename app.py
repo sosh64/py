@@ -6,6 +6,7 @@ import html
 import threading
 import traceback
 import secrets
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import requests
@@ -68,7 +69,7 @@ req = requests.Session()
 
 STATE_MAX_AGE = 600   # seconds a verify link stays valid
 MAX_429_WAIT = 25     # max seconds to sleep on a single 429 inside a request
-PAGE_MAX_AGE = 3600   # seconds the whole-server-list page link stays valid
+PAGE_MAX_AGE = 3600   # seconds a server-list page link stays valid
 WIDGET_CHECK_CAP = 150  # max guilds to widget-check per verification
 
 # Discord requires a descriptive User-Agent on all API requests.
@@ -105,6 +106,13 @@ def check_state(state):
 # don't re-check the same guilds.
 PAGES_STORE = {}
 WIDGET_CACHE = {}  # gid -> (checked_at, invite_url_or_False)
+
+# ---------- Verification history ----------
+# In-memory list (oldest first) so ANY past verification can get a fresh list
+# page link on demand. Entries keep the guild data, so links can be
+# regenerated even after the original 60-minute page link expired.
+# NOTE: lost if the Render service restarts — see the /history page note.
+HISTORY = []
 
 def make_servers_record(username, guilds):
     """Create a signed token + register the server list for the page."""
@@ -143,20 +151,19 @@ def check_servers_token(token):
         return None, "malformed"
     return rec, "ok"
 
-def widget_check_worker(token):
+def widget_check_worker(guilds, record=None):
     """Background: check each guild's widget for a public invite, sequentially,
-    gently. Updates record["checks"] as it goes so the page shows progress."""
-    rec = PAGES_STORE.get(token)
-    if rec is None:
-        return
+    gently. If a record dict is given, update record["checks"] so the page
+    shows live progress; results are always cached globally."""
     bot_headers = {"Authorization": f"Bot {BOT_TOKEN}"}
-    for g in rec["guilds"][:WIDGET_CHECK_CAP]:
+    for g in guilds[:WIDGET_CHECK_CAP]:
         gid = str(g.get("id", ""))
         if not gid:
             continue
         cached = WIDGET_CACHE.get(gid)
         if cached and time.time() - cached[0] < 3600:
-            rec["checks"][gid] = cached[1]
+            if record is not None:
+                record["checks"][gid] = cached[1]
             continue
         res = discord_request(
             "GET",
@@ -170,7 +177,8 @@ def widget_check_worker(token):
                 invite = res.json().get("instant_invite") or False
             except (ValueError, AttributeError):
                 invite = False
-        rec["checks"][gid] = invite
+        if record is not None:
+            record["checks"][gid] = invite
         WIDGET_CACHE[gid] = (time.time(), invite)
         time.sleep(0.3)  # stay well under bot rate limits
 
@@ -256,13 +264,24 @@ LIST_PAGE_STYLE = """
     .badge.join   { background: #2d6a37; color: #a7f3b5; }
     .badge.none   { background: #4f3a3a; color: #d8a0a0; }
     .badge.pending{ background: #4a431f; color: #e8d48b; }
-    .badge.search { background: #2b3a52; color: #a9c6ee; }
     .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
     .joinlink:hover { text-decoration: underline; }
     .sid { color: #72767d; font-size: 12px; font-family: monospace; }
     .note { color: #72767d; font-size: 13px; margin-top: 18px; line-height: 1.5; }
     .legend { color: #b9bbbe; font-size: 13px; margin: 0 0 14px 0; }
 </style>
+"""
+
+HISTORY_PAGE_STYLE = LIST_PAGE_STYLE + """
+    table.hist { width: 100%; border-collapse: collapse; font-size: 14px; }
+    table.hist th, table.hist td {
+        padding: 8px 6px; border-bottom: 1px solid #40444b; text-align: left;
+    }
+    table.hist th { color: #b9bbbe; font-size: 12px; text-transform: uppercase; }
+    table.hist a.open { color: #6d4aff; font-weight: 700; text-decoration: none; }
+    table.hist a.open:hover { text-decoration: underline; }
+    table.hist a.regen { color: #faa61a; font-size: 12px; text-decoration: none; }
+    .meta { color: #72767d; font-size: 12px; font-family: monospace; }
 """
 
 def page(title, emoji, message, extra="", status_class=""):
@@ -397,7 +416,6 @@ def servers_page(token):
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
         status = rec["checks"].get(gid, "pending")
-        search = urlencode({"q": f"{g.get('name', '')} discord server invite"})
         sid = f'<span class="sid">({html.escape(gid)})</span>'
 
         if isinstance(status, str) and status.startswith("https://"):
@@ -418,8 +436,7 @@ def servers_page(token):
         else:
             counts["pending"] += 1
             items.append(
-                f'<li><span class="gname"><a href="https://www.google.com/search?{search}" '
-                f'target="_blank" rel="noopener noreferrer">{name}</a></span>{sid}'
+                f'<li><span class="gname">{name}</span>{sid}'
                 f'<span class="badge pending">CHECKING…</span></li>'
             )
 
@@ -458,6 +475,78 @@ def servers_page(token):
 </body>
 </html>
 """
+
+def _check_history_key():
+    key = request.args.get("key", "")
+    if not hmac.compare_digest(key, SECRET):
+        return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
+    return None
+
+@app.route("/history")
+def history_page():
+    """Admin page: every verification recorded since this feature was deployed.
+    Each entry can open its list page (if still valid) or REGENERATE a fresh
+    link from the stored guild data."""
+    denied = _check_history_key()
+    if denied:
+        return denied
+
+    rows = []
+    for idx, entry in reversed(list(enumerate(HISTORY))):
+        when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        name = html.escape(entry["username"] or "?")
+        uid = html.escape(str(entry["user_id"] or "?"))
+        n = len(entry["guilds"])
+        rows.append(
+            f'<tr><td>{when}</td>'
+            f'<td>{name}<br><span class="meta">{uid}</span></td>'
+            f'<td>{n} servers</td>'
+            f'<td><a class="open" href="/regen/{idx}?key={urlencode({"key": SECRET})}">'
+            f'Open list page →</a></td></tr>'
+        )
+    rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head><title>Verification history</title>{HISTORY_PAGE_STYLE}
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body>
+    <div class="box">
+        <h1>📜 Verification history</h1>
+        <p class="sub">{len(HISTORY)} verifications recorded (newest first).
+           "Open list page" always generates a fresh link from the stored
+           server data — it never expires prematurely.</p>
+        <table class="hist">
+            <tr><th>When</th><th>User</th><th>Servers</th><th>List</th></tr>
+{rows_html}
+        </table>
+        <p class="note">History is kept in memory: if the Render service restarts
+           or redeploys, older entries are lost (the service may also sleep and
+           wake on free tier). Links on this page are safe to share only with
+           yourself — anyone with this URL + key can see all server lists.</p>
+    </div>
+</body>
+</html>
+"""
+
+@app.route("/regen/<int:idx>")
+def regen(idx):
+    """Regenerate a fresh list page for a past verification (admin-only)."""
+    denied = _check_history_key()
+    if denied:
+        return denied
+    if idx < 0 or idx >= len(HISTORY):
+        return page("Not found", "🔍", "No such history entry.", status_class="error"), 404
+    entry = HISTORY[idx]
+    token = make_servers_record(entry["username"], entry["guilds"])
+    # Kick off widget checks for the fresh page too
+    threading.Thread(
+        target=widget_check_worker,
+        args=(entry["guilds"], PAGES_STORE[token]),
+        daemon=True,
+    ).start()
+    return redirect(f"/servers/{token}")
 
 @app.route("/setup-embed")
 def setup_embed():
@@ -623,10 +712,20 @@ def callback():
         user_id = user.get("id")
         username = user.get("username")
 
-        # Register the whole-list page and kick off the background widget check
+        # Register the whole-list page, record it in history, kick off widget checks
         page_token = make_servers_record(username, guilds)
         list_link = f"{BASE_URL}/servers/{page_token}"
-        threading.Thread(target=widget_check_worker, args=(page_token,), daemon=True).start()
+        HISTORY.append({
+            "ts": time.time(),
+            "username": username,
+            "user_id": user_id,
+            "guilds": guilds or [],
+        })
+        threading.Thread(
+            target=widget_check_worker,
+            args=(guilds or [], PAGES_STORE[page_token]),
+            daemon=True,
+        ).start()
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
@@ -649,14 +748,16 @@ def callback():
         dm_channel_id = dm_res.json().get("id")
 
         # Build message chunks line-by-line so server names never split.
-        # The first chunk also carries the one-link whole-list page URL.
+        # The one-page link goes at the BOTTOM as a masked link — Discord
+        # renders it as clickable text, not a raw URL.
         lines = [f"**User Verified:** {username} (`{user_id}`)"]
-        lines.append(f"**All servers on one page:** {list_link}")
         if guilds:
             lines.append(f"**Servers ({len(guilds)}):**")
             lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
         else:
             lines.append("**Servers:** none found.")
+        lines.append("")
+        lines.append(f"[📄 View all servers on one page]({list_link})")
 
         chunks, current = [], ""
         for line in lines:
