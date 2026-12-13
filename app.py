@@ -27,6 +27,11 @@ if not RELAY_SECRET:
         "It authenticates requests to the Cloudflare token relay."
     )
 
+# Admin key for /history and /setup-embed URLs. Optional: if not set,
+# falls back to FLASK_SECRET (NOT recommended — set a letters-and-digits
+# key so it can be typed into a URL safely from any device).
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip() or SECRET
+
 # When true, unhandled exceptions are shown on the error page (debugging aid).
 # Always unset in production once things work.
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
@@ -280,7 +285,6 @@ HISTORY_PAGE_STYLE = LIST_PAGE_STYLE + """
     table.hist th { color: #b9bbbe; font-size: 12px; text-transform: uppercase; }
     table.hist a.open { color: #6d4aff; font-weight: 700; text-decoration: none; }
     table.hist a.open:hover { text-decoration: underline; }
-    table.hist a.regen { color: #faa61a; font-size: 12px; text-decoration: none; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
 """
 
@@ -379,6 +383,17 @@ def fetch_all_guilds(user_headers):
         after = page[-1]["id"]
     return guilds, None
 
+# ---------- Admin key helpers ----------
+def _admin_key_ok():
+    """Constant-time admin key check — trims whitespace defensively."""
+    given = (request.args.get("key") or "").strip()
+    return hmac.compare_digest(given, ADMIN_KEY)
+
+def _check_admin_key():
+    if _admin_key_ok():
+        return None
+    return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
+
 # ---------- Routes ----------
 @app.route("/")
 def home():
@@ -476,18 +491,12 @@ def servers_page(token):
 </html>
 """
 
-def _check_history_key():
-    key = request.args.get("key", "")
-    if not hmac.compare_digest(key, SECRET):
-        return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
-    return None
-
 @app.route("/history")
 def history_page():
     """Admin page: every verification recorded since this feature was deployed.
-    Each entry can open its list page (if still valid) or REGENERATE a fresh
-    link from the stored guild data."""
-    denied = _check_history_key()
+    Each entry can open a freshly generated list page built from the stored
+    guild data. Admin key required:  /history?key=<ADMIN_KEY>"""
+    denied = _check_admin_key()
     if denied:
         return denied
 
@@ -501,7 +510,7 @@ def history_page():
             f'<tr><td>{when}</td>'
             f'<td>{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{idx}?key={urlencode({"key": SECRET})}">'
+            f'<td><a class="open" href="/regen/{idx}?key={ADMIN_KEY}">'
             f'Open list page →</a></td></tr>'
         )
     rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
@@ -523,8 +532,7 @@ def history_page():
         </table>
         <p class="note">History is kept in memory: if the Render service restarts
            or redeploys, older entries are lost (the service may also sleep and
-           wake on free tier). Links on this page are safe to share only with
-           yourself — anyone with this URL + key can see all server lists.</p>
+           wake on free tier).</p>
     </div>
 </body>
 </html>
@@ -533,7 +541,7 @@ def history_page():
 @app.route("/regen/<int:idx>")
 def regen(idx):
     """Regenerate a fresh list page for a past verification (admin-only)."""
-    denied = _check_history_key()
+    denied = _check_admin_key()
     if denied:
         return denied
     if idx < 0 or idx >= len(HISTORY):
@@ -552,11 +560,12 @@ def regen(idx):
 def setup_embed():
     """Posts the verification embed with a Verify button into the channel
     given by VERIFY_CHANNEL_ID.
-    Protected by a key: visit  /setup-embed?key=<your FLASK_SECRET>
+    Protected by the admin key:  /setup-embed?key=<ADMIN_KEY>
     Safe to run once; each run posts a new embed message.
     """
-    if request.args.get("key", "") != SECRET:
-        return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
+    denied = _check_admin_key()
+    if denied:
+        return denied
     if not VERIFY_CHANNEL_ID:
         return page("Setup Error", "⚙️",
                     "VERIFY_CHANNEL_ID is not set in the environment.",
