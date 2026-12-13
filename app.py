@@ -7,7 +7,7 @@ import threading
 import traceback
 import secrets
 from datetime import datetime, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 
 import requests
 from flask import Flask, request, jsonify, redirect
@@ -277,7 +277,10 @@ LIST_PAGE_STYLE = """
 </style>
 """
 
-HISTORY_PAGE_STYLE = LIST_PAGE_STYLE + """
+# History-page-only CSS. IMPORTANT: these rules are injected BEFORE the
+# closing </style> of LIST_PAGE_STYLE — appending after it would dump the
+# CSS onto the page as visible text.
+_HISTORY_EXTRA_CSS = """
     table.hist { width: 100%; border-collapse: collapse; font-size: 14px; }
     table.hist th, table.hist td {
         padding: 8px 6px; border-bottom: 1px solid #40444b; text-align: left;
@@ -287,6 +290,7 @@ HISTORY_PAGE_STYLE = LIST_PAGE_STYLE + """
     table.hist a.open:hover { text-decoration: underline; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
 """
+HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
 
 def page(title, emoji, message, extra="", status_class=""):
     return f"""
@@ -394,6 +398,12 @@ def _check_admin_key():
         return None
     return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
 
+def _admin_qs():
+    """Admin key as a properly URL-encoded query string component.
+    Special characters (like '#') MUST be encoded or browsers truncate
+    everything after them."""
+    return urlencode({"key": ADMIN_KEY})
+
 # ---------- Routes ----------
 @app.route("/")
 def home():
@@ -500,6 +510,7 @@ def history_page():
     if denied:
         return denied
 
+    regen_qs = _admin_qs()
     rows = []
     for idx, entry in reversed(list(enumerate(HISTORY))):
         when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -510,7 +521,7 @@ def history_page():
             f'<tr><td>{when}</td>'
             f'<td>{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{idx}?key={ADMIN_KEY}">'
+            f'<td><a class="open" href="/regen/{idx}?{regen_qs}">'
             f'Open list page →</a></td></tr>'
         )
     rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
