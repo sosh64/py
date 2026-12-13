@@ -1,18 +1,20 @@
 import os
 import time
+import hmac
+import hashlib
 import traceback
 import secrets
 from urllib.parse import urlencode
 
 import requests
-from flask import Flask, request, session, redirect
+from flask import Flask, request, redirect
 
 # ---------- Fail fast on configuration errors ----------
 SECRET = os.environ.get("FLASK_SECRET", "").strip()
 if not SECRET:
     raise RuntimeError(
         "FLASK_SECRET must be set in the environment. "
-        "Sessions cannot work without a stable, shared secret key."
+        "It signs the OAuth state — verification cannot work without it."
     )
 
 # When true, unhandled exceptions are shown on the error page (debugging aid).
@@ -20,7 +22,7 @@ if not SECRET:
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 
 app = Flask(__name__)
-app.secret_key = SECRET
+app.secret_key = SECRET  # kept for completeness; flow no longer relies on cookies
 
 CLIENT_ID = os.environ.get("CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", "").strip()
@@ -37,6 +39,31 @@ VERIFIED_ROLE_ID = "1581347569240383680"
 YOUR_USER_ID = "1444050755173748898"
 
 req = requests.Session()
+
+STATE_MAX_AGE = 600  # seconds a verify link stays valid
+
+# ---------- Stateless signed OAuth state (no cookies needed) ----------
+def make_state():
+    """Sign a timestamp with FLASK_SECRET: '<ts>.<hmac>'."""
+    ts = str(int(time.time()))
+    sig = hmac.new(SECRET.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+def check_state(state):
+    """Return (ok, reason) — valid signature and fresh timestamp."""
+    if not state or "." not in state:
+        return False, "malformed"
+    ts, _, sig = state.partition(".")
+    expected = hmac.new(SECRET.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return False, "bad signature"
+    try:
+        age = time.time() - int(ts)
+    except ValueError:
+        return False, "bad timestamp"
+    if age < 0 or age > STATE_MAX_AGE:
+        return False, f"expired ({age:.0f}s old)"
+    return True, "ok"
 
 # ---------- Shared page styling ----------
 PAGE_STYLE = """
@@ -145,13 +172,9 @@ def home():
 
 @app.route("/verify")
 def verify():
-    """Starting point: generate state, then send user to Discord's auth page."""
-    state = secrets.token_urlsafe(16)
-    session["oauth_state"] = state
-
-    # TEMP DEBUG: confirms the state was actually stored in a signed session
-    app.logger.warning("[debug] verify: set oauth_state=%r", state)
-
+    """Starting point: build a signed state, then send user to Discord's auth page."""
+    state = make_state()
+    app.logger.info("verify: issued state for age check (valid for %ss)", STATE_MAX_AGE)
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -163,10 +186,6 @@ def verify():
 
 @app.route("/callback")
 def callback():
-    # TEMP DEBUG: shows whether the session cookie survived the round trip
-    app.logger.warning("[debug] callback: incoming cookies: %r", dict(request.cookies))
-    app.logger.warning("[debug] callback: decoded session: %r", dict(session))
-
     try:
         code = request.args.get("code")
         state = request.args.get("state")
@@ -178,18 +197,14 @@ def callback():
             return page("Setup Error", "⚙️", "Server misconfigured: missing environment variables.",
                         status_class="error"), 500
 
-        # CSRF check: the state we generated must match what Discord sent back
-        saved_state = session.pop("oauth_state", None)
-        if not saved_state or saved_state != state:
-            session_cookie_name = app.config.get("SESSION_COOKIE_NAME", "session")
-            app.logger.warning(
-                "[debug] state mismatch: saved=%r incoming=%r cookie_sent=%s",
-                saved_state,
-                state,
-                bool(request.cookies.get(session_cookie_name)),
-            )
-            return page("Session expired", "🔄", "Invalid verification session. Click Verify in Discord again.",
-                        status_class="warning"), 400
+        # Stateless CSRF check: state must carry OUR valid signature and be fresh.
+        # No session cookie is involved — cannot be broken by cookie issues.
+        ok, reason = check_state(state)
+        if not ok:
+            app.logger.warning("callback: state rejected (%s): %r", reason, state)
+            msg = ("This verification link is expired or invalid. "
+                   "Click the Verify button in Discord again.")
+            return page("Link expired", "🔄", msg, status_class="warning"), 400
 
         # 1. Exchange code for user token
         token_res = discord_request(
