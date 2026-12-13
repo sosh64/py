@@ -41,6 +41,7 @@ YOUR_USER_ID = "1444050755173748898"
 req = requests.Session()
 
 STATE_MAX_AGE = 600  # seconds a verify link stays valid
+MAX_429_WAIT = 25    # max seconds to sleep on a single 429 inside a request
 
 # Discord requires a descriptive User-Agent on all API requests.
 # Without one, responses can be blocked or replaced by Cloudflare challenges.
@@ -124,6 +125,23 @@ def page(title, emoji, message, extra="", status_class=""):
 """
 
 # ---------- Rate limit helper ----------
+def _429_wait_seconds(res):
+    """Work out how long a 429 wants us to wait, from body or header."""
+    delay = None
+    try:
+        delay = float(res.json().get("retry_after", 0))
+    except (ValueError, AttributeError):
+        pass
+    if not delay or delay <= 0:
+        # Non-JSON 429 (Cloudflare/proxy): fall back to the Retry-After header
+        try:
+            delay = float(res.headers.get("Retry-After", 0))
+        except (TypeError, ValueError):
+            delay = 0
+    if not delay or delay <= 0:
+        delay = 2.0
+    return min(delay, MAX_429_WAIT)
+
 def discord_request(method, url, *, max_retries=3, **kwargs):
     """Make a Discord API request with a proper User-Agent, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
@@ -141,13 +159,15 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
             time.sleep(1.5)
             continue
         if res.status_code == 429:
-            try:
-                retry_after = float(res.json().get("retry_after", 1))
-            except (ValueError, AttributeError):
-                retry_after = 1.0
             if attempt == max_retries:
+                app.logger.error(
+                    "Still rate-limited (429) after %s tries on %s %s",
+                    max_retries + 1, method, url,
+                )
                 return res
-            time.sleep(retry_after + 0.5)  # small buffer
+            delay = _429_wait_seconds(res)
+            app.logger.warning("429 on %s %s — waiting %.1fs", method, url, delay)
+            time.sleep(delay)
             continue
         return res
     return res
@@ -227,7 +247,6 @@ def callback():
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if token_res.status_code != 200:
-            # Don't echo the raw API response to the visitor (may hint at secrets)
             body = token_res.text
             # Cloudflare/HTML bodies mean the request was blocked, not an OAuth error
             if "<html" in body.lower() or "cloudflare" in body.lower():
