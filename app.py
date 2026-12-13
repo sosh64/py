@@ -7,7 +7,7 @@ import secrets
 from urllib.parse import urlencode
 
 import requests
-from flask import Flask, request, redirect
+from flask import Flask, request, jsonify, redirect
 
 # ---------- Fail fast on configuration errors ----------
 SECRET = os.environ.get("FLASK_SECRET", "").strip()
@@ -219,6 +219,44 @@ def verify():
         "state": state,
     })
     return redirect(f"https://discord.com/oauth2/authorize?{params}")
+
+@app.route("/diag")
+def diag():
+    """TEMP DEBUG: tests whether Render's egress can reach Discord's token endpoint.
+
+    Sends the same request shape the real flow uses, but with DUMMY credentials —
+    no secrets are exposed. A healthy Discord returns JSON with an OAuth error;
+    a Cloudflare challenge returns HTML.
+    """
+    try:
+        res = req.post(
+            f"{API_BASE}/oauth2/token",
+            data={
+                "client_id": "000000000000000000",
+                "client_secret": "dummy_secret_for_diagnostic",
+                "grant_type": "authorization_code",
+                "code": "dummy_code_for_diagnostic",
+                "redirect_uri": REDIRECT_URI,
+            },
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+            },
+            timeout=15,
+        )
+        content_type = res.headers.get("Content-Type", "?")
+        server = res.headers.get("Server", "?")
+        cf_ray = res.headers.get("CF-Ray", "-")
+        return jsonify(
+            status=res.status_code,
+            content_type=content_type,
+            server=server,
+            cf_ray=cf_ray,
+            body=res.text[:400],
+        )
+    except Exception as exc:
+        return jsonify(error=f"{type(exc).__name__}: {exc}"), 500
 
 @app.route("/callback")
 def callback():
