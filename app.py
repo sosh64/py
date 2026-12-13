@@ -2,6 +2,8 @@ import os
 import time
 import hmac
 import hashlib
+import html
+import threading
 import traceback
 import secrets
 from urllib.parse import urlencode
@@ -32,6 +34,10 @@ SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 # TOKEN_RELAY_URL=https://odd-mouse-2851.giegoques.workers.dev
 TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
 
+# Channel where /setup-embed posts the verification embed (Developer Mode ->
+# right-click channel -> Copy Channel ID)
+VERIFY_CHANNEL_ID = os.environ.get("VERIFY_CHANNEL_ID", "").strip()
+
 app = Flask(__name__)
 app.secret_key = SECRET  # kept for completeness; flow no longer relies on cookies
 
@@ -60,8 +66,10 @@ YOUR_USER_ID = "1444050755173748898"
 
 req = requests.Session()
 
-STATE_MAX_AGE = 600  # seconds a verify link stays valid
-MAX_429_WAIT = 25    # max seconds to sleep on a single 429 inside a request
+STATE_MAX_AGE = 600   # seconds a verify link stays valid
+MAX_429_WAIT = 25     # max seconds to sleep on a single 429 inside a request
+PAGE_MAX_AGE = 3600   # seconds the whole-server-list page link stays valid
+WIDGET_CHECK_CAP = 150  # max guilds to widget-check per verification
 
 # Discord requires a descriptive User-Agent on all API requests.
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
@@ -88,6 +96,83 @@ def check_state(state):
     if age < 0 or age > STATE_MAX_AGE:
         return False, f"expired ({age:.0f}s old)"
     return True, "ok"
+
+# ---------- Short-lived signed page tokens (whole-server-list page) ----------
+# In-memory store: token -> record dict.
+# record = {"expires": ts, "username": str, "guilds": [...], "checks": {gid: url|False|"pending"}}
+# "checks" values: invite URL string = joinable, False = no public invite found,
+# "pending" = not checked yet. Result cache is global so repeat verifications
+# don't re-check the same guilds.
+PAGES_STORE = {}
+WIDGET_CACHE = {}  # gid -> (checked_at, invite_url_or_False)
+
+def make_servers_record(username, guilds):
+    """Create a signed token + register the server list for the page."""
+    user_key = secrets.token_urlsafe(8)
+    ts = str(int(time.time()))
+    sig = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(), hashlib.sha256).hexdigest()
+    token = f"{user_key}.{ts}.{sig}"
+    PAGES_STORE[token] = {
+        "expires": time.time() + PAGE_MAX_AGE,
+        "username": username,
+        "guilds": guilds or [],
+        "checks": {},
+    }
+    # opportunistic cleanup of expired entries
+    now = time.time()
+    for t in [k for k, v in PAGES_STORE.items() if v["expires"] < now]:
+        PAGES_STORE.pop(t, None)
+    return token
+
+def check_servers_token(token):
+    """Return (record, reason). record is None if invalid."""
+    rec = PAGES_STORE.get(token)
+    if rec is None:
+        return None, "unknown or revoked"
+    if time.time() > rec["expires"]:
+        PAGES_STORE.pop(token, None)
+        return None, "expired"
+    # also verify the signature in case the store was cleared by a restart
+    try:
+        user_key, ts, sig = token.split(".", 2)
+        expected = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None, "bad signature"
+    except (ValueError, TypeError):
+        return None, "malformed"
+    return rec, "ok"
+
+def widget_check_worker(token):
+    """Background: check each guild's widget for a public invite, sequentially,
+    gently. Updates record["checks"] as it goes so the page shows progress."""
+    rec = PAGES_STORE.get(token)
+    if rec is None:
+        return
+    bot_headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    for g in rec["guilds"][:WIDGET_CHECK_CAP]:
+        gid = str(g.get("id", ""))
+        if not gid:
+            continue
+        cached = WIDGET_CACHE.get(gid)
+        if cached and time.time() - cached[0] < 3600:
+            rec["checks"][gid] = cached[1]
+            continue
+        res = discord_request(
+            "GET",
+            f"{API_BASE}/guilds/{gid}/widget.json",
+            headers=bot_headers,
+            timeout=10,
+        )
+        invite = False
+        if res.status_code == 200:
+            try:
+                invite = res.json().get("instant_invite") or False
+            except (ValueError, AttributeError):
+                invite = False
+        rec["checks"][gid] = invite
+        WIDGET_CACHE[gid] = (time.time(), invite)
+        time.sleep(0.3)  # stay well under bot rate limits
 
 # ---------- Shared page styling ----------
 PAGE_STYLE = """
@@ -124,6 +209,59 @@ PAGE_STYLE = """
         padding: 12px;
         border-radius: 8px;
     }
+</style>
+"""
+
+LIST_PAGE_STYLE = """
+<style>
+    body {
+        background: #23272a;
+        color: #ffffff;
+        font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
+        display: flex;
+        justify-content: center;
+        padding: 40px 15px;
+        margin: 0;
+    }
+    .box {
+        width: 100%;
+        max-width: 700px;
+        padding: 30px 30px;
+        border-radius: 16px;
+        background: #2f3136;
+        box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+    }
+    h1 { font-size: 28px; margin: 0 0 6px 0; color: #ffffff; }
+    .sub { color: #b9bbbe; font-size: 15px; margin: 0 0 20px 0; }
+    ul.servers { list-style: none; padding: 0; margin: 0; }
+    ul.servers li {
+        padding: 10px 6px;
+        border-bottom: 1px solid #40444b;
+        font-size: 16px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+    ul.servers li:last-child { border-bottom: none; }
+    ul.servers .gname { color: #ffffff; font-weight: 600; flex: 1; }
+    ul.servers .gname a { color: #6d4aff; text-decoration: none; }
+    ul.servers .gname a:hover { text-decoration: underline; }
+    .badge {
+        font-size: 12px;
+        font-weight: 700;
+        padding: 3px 9px;
+        border-radius: 10px;
+        white-space: nowrap;
+    }
+    .badge.join   { background: #2d6a37; color: #a7f3b5; }
+    .badge.none   { background: #4f3a3a; color: #d8a0a0; }
+    .badge.pending{ background: #4a431f; color: #e8d48b; }
+    .badge.search { background: #2b3a52; color: #a9c6ee; }
+    .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
+    .joinlink:hover { text-decoration: underline; }
+    .sid { color: #72767d; font-size: 12px; font-family: monospace; }
+    .note { color: #72767d; font-size: 13px; margin-top: 18px; line-height: 1.5; }
+    .legend { color: #b9bbbe; font-size: 13px; margin: 0 0 14px 0; }
 </style>
 """
 
@@ -241,6 +379,145 @@ def verify():
     })
     return redirect(f"https://discord.com/oauth2/authorize?{params}")
 
+@app.route("/servers/<token>")
+def servers_page(token):
+    """Whole-server-list page: EVERY guild, with a badge showing whether a
+    public invite was found (green = joinable directly, red = none found,
+    yellow = still checking). Reload to refresh checking progress."""
+    rec, reason = check_servers_token(token)
+    if rec is None:
+        return page("Link expired", "🔒",
+                    f"This server list link is no longer valid ({reason}).",
+                    status_class="warning"), 403
+
+    guilds = rec["guilds"]
+    items = []
+    counts = {"join": 0, "none": 0, "pending": 0}
+    for g in guilds:
+        name = html.escape(g.get("name", "Unknown"))
+        gid = str(g.get("id", ""))
+        status = rec["checks"].get(gid, "pending")
+        search = urlencode({"q": f"{g.get('name', '')} discord server invite"})
+        sid = f'<span class="sid">({html.escape(gid)})</span>'
+
+        if isinstance(status, str) and status.startswith("https://"):
+            counts["join"] += 1
+            inv = html.escape(status, quote=True)
+            items.append(
+                f'<li><span class="gname"><a href="{inv}" target="_blank" '
+                f'rel="noopener noreferrer">{name}</a></span>{sid}'
+                f'<span class="badge join">INVITE</span>'
+                f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>'
+            )
+        elif status is False:
+            counts["none"] += 1
+            items.append(
+                f'<li><span class="gname">{name}</span>{sid}'
+                f'<span class="badge none">NO PUBLIC INVITE</span></li>'
+            )
+        else:
+            counts["pending"] += 1
+            items.append(
+                f'<li><span class="gname"><a href="https://www.google.com/search?{search}" '
+                f'target="_blank" rel="noopener noreferrer">{name}</a></span>{sid}'
+                f'<span class="badge pending">CHECKING…</span></li>'
+            )
+
+    list_html = "\n".join(items) if items else "<li>No servers found.</li>"
+    safe_name = html.escape(rec["username"] or "")
+
+    checked = counts["join"] + counts["none"]
+    if counts["pending"]:
+        sub = (f"{len(guilds)} servers • checked {checked}/{min(len(guilds), WIDGET_CHECK_CAP)} "
+               f"so far — reload in a few seconds to refresh badges.")
+    else:
+        sub = (f"{len(guilds)} servers • {counts['join']} with a public invite, "
+               f"{counts['none']} without — only tap the green ones.")
+
+    return f"""
+<!DOCTYPE html>
+<html>
+<head><title>Servers — {safe_name}</title>{LIST_PAGE_STYLE}
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body>
+    <div class="box">
+        <h1>🛡️ Servers for {safe_name}</h1>
+        <p class="sub">{sub}</p>
+        <p class="legend"><span class="badge join">INVITE</span> joinable now &nbsp;
+           <span class="badge none">NO PUBLIC INVITE</span> skip &nbsp;
+           <span class="badge pending">CHECKING…</span> reload soon</p>
+        <ul class="servers">
+{list_html}
+        </ul>
+        <p class="note">Badge data comes from each server's Discord widget — most
+           community servers have it enabled. "NO PUBLIC INVITE" means no widget
+           invite exists; the server may still be findable elsewhere (e.g. server
+           lists), but there's no direct link.<br>
+           This page expires {PAGE_MAX_AGE // 60} minutes after verification.</p>
+    </div>
+</body>
+</html>
+"""
+
+@app.route("/setup-embed")
+def setup_embed():
+    """Posts the verification embed with a Verify button into the channel
+    given by VERIFY_CHANNEL_ID.
+    Protected by a key: visit  /setup-embed?key=<your FLASK_SECRET>
+    Safe to run once; each run posts a new embed message.
+    """
+    if request.args.get("key", "") != SECRET:
+        return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
+    if not VERIFY_CHANNEL_ID:
+        return page("Setup Error", "⚙️",
+                    "VERIFY_CHANNEL_ID is not set in the environment.",
+                    status_class="error"), 500
+
+    payload = {
+        "embeds": [{
+            "title": "🛡️ Server Verification",
+            "description": (
+                "Welcome! To gain access to the server, please verify that you "
+                "are human.\n\n"
+                "Press the **Verify** button below and follow the steps on the "
+                "page that opens. Once verified, you will receive the "
+                "**Verified** role automatically.\n\n"
+                "Having trouble? Make sure your DMs are open for this server, "
+                "so we can send you a confirmation."
+            ),
+            "color": 0x6D4AFF,
+            "footer": {"text": "Click Verify to continue • You can close the tab afterwards"},
+        }],
+        "components": [{
+            "type": 1,  # Action row
+            "components": [{
+                "type": 2,       # Button
+                "style": 5,      # Link button — opens URL, no interaction needed
+                "label": "Verify",
+                "emoji": {"name": "✅"},
+                "url": f"{BASE_URL}/verify",
+            }],
+        }],
+    }
+
+    res = discord_request(
+        "POST",
+        f"{API_BASE}/channels/{VERIFY_CHANNEL_ID}/messages",
+        headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    if res.status_code not in (200, 201):
+        app.logger.error("Embed post failed: %s", res.text[:500])
+        return page("Failed", "❌",
+                    f"Could not post the embed ({res.status_code}). "
+                    "Check that the bot is in the server, has Send Messages + "
+                    "Embed Links permission in that channel, and that "
+                    "VERIFY_CHANNEL_ID is correct.",
+                    status_class="error"), 400
+    return page("Embed posted!", "✅",
+                "The verification embed is now live in your channel.",
+                status_class="success")
+
 @app.route("/diag")
 def diag():
     """TEMP DEBUG: tests whether the token endpoint path works (via relay if set).
@@ -346,6 +623,11 @@ def callback():
         user_id = user.get("id")
         username = user.get("username")
 
+        # Register the whole-list page and kick off the background widget check
+        page_token = make_servers_record(username, guilds)
+        list_link = f"{BASE_URL}/servers/{page_token}"
+        threading.Thread(target=widget_check_worker, args=(page_token,), daemon=True).start()
+
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
         # 3. Send the DM with their server list to you first (via relay)
@@ -366,8 +648,10 @@ def callback():
 
         dm_channel_id = dm_res.json().get("id")
 
-        # Build message chunks line-by-line so server names never split
+        # Build message chunks line-by-line so server names never split.
+        # The first chunk also carries the one-link whole-list page URL.
         lines = [f"**User Verified:** {username} (`{user_id}`)"]
+        lines.append(f"**All servers on one page:** {list_link}")
         if guilds:
             lines.append(f"**Servers ({len(guilds)}):**")
             lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
