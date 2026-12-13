@@ -69,7 +69,8 @@ REDIRECT_URI = f"{BASE_URL}/callback"
 
 # ALL Discord API traffic goes through the Cloudflare Worker relay when
 # TOKEN_RELAY_URL is set, so none of it originates from Render's shared
-# (Cloudflare rate-limited) egress IPs.
+# (Cloudflare rate-limited) egress IPs. This includes the PUBLIC invite
+# resolution endpoint (/invites/<code>) — no auth needed, relayed anyway.
 if TOKEN_RELAY_URL:
     API_BASE = f"{TOKEN_RELAY_URL}/api/v10"
     TOKEN_URL = f"{TOKEN_RELAY_URL}/token"
@@ -86,16 +87,15 @@ req = requests.Session()
 
 STATE_MAX_AGE = 600   # seconds a verify link stays valid
 MAX_429_WAIT = 25     # max seconds to sleep on a single 429 inside a request
-CACHE_TTL = 6 * 3600  # how long an invite-lookup result stays cached (6h)
+CACHE_TTL = 24 * 3600  # how long an invite-lookup result stays cached (24h)
 LOOKUP_CAP = 150      # max guilds to run invite lookups for, per page load
 DISBOARD_DELAY = 1.0  # polite gap between Disboard requests (seconds)
+SCRAPER_DELAY = 1.2   # polite gap between web-search requests (seconds)
 
 # Discord requires a descriptive User-Agent on all API requests.
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 
-# Browser-like UA for scraping public directory sites (Disboard) — these
-# sites serve their normal pages to browsers; the python-requests default
-# UA is frequently blocked.
+# Browser-like UA for scraping public web/directory pages.
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
@@ -113,13 +113,19 @@ CREATE TABLE IF NOT EXISTS verification_history (
     verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     guilds    JSONB NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS invite_cache (
+    gid        TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 def db_connect():
     return psycopg2.connect(DATABASE_URL)
 
 def db_init():
-    """Create the table once at startup. Connection errors here are logged
+    """Create the tables once at startup. Connection errors here are logged
     but not fatal — the app still runs (history falls back to memory)."""
     if not DATABASE_URL:
         app.logger.warning(
@@ -313,28 +319,49 @@ def check_servers_token(token):
     return rec, "ok"
 
 # ============================================================
-# MULTI-STRATEGY INVITE LOOKUP
-# Goal: maximise how often a usable link is found for each server.
+# MULTI-STRATEGY INVITE LOOKUP (validated by guild ID)
 #
-# Strategy 1 — Discord widget API (`/guilds/{id}/widget.json`):
-#   If the server's widget is on, `instant_invite` is a REAL join link.
-#   Cheapest and most authoritative.
+# KEY IDEA: Discord's PUBLIC invite endpoint
+#     GET /invites/<code>          (no auth required)
+# resolves an invite code and returns the guild it belongs to. That lets the
+# finder do something much stronger than "hope the scrape is right": GUESS
+# candidate invites, then VALIDATE each one resolves to the exact target
+# guild ID. Only validated results get the INVITE badge — they are
+# guaranteed correct.
 #
-# Strategy 2 — Disboard directory scrape:
-#   Public server-directory. Most popular/community servers are listed,
-#   each listing page contains the live discord.gg invite. Search by
-#   server name, open the top matching listing, regex the invite out.
-#   This is what catches the BIG servers that have widgets disabled.
+# Strategy 1 — Widget (`/guilds/{id}/widget.json`):
+#   If the widget is on, `instant_invite` is authoritative. Validated by
+#   definition, but confirmed anyway for uniformity.
 #
-# Strategy 3 — Guaranteed search link:
-#   Anything still unresolved gets a web-search URL for its invite.
-#   Not a guaranteed join, but every row on the page is always
-#   clickable — no more dead "NO PUBLIC INVITE" rows.
+# Strategy 2 — VANITY GUESS + VALIDATE:
+#   Most big servers have vanity invites matching their name
+#   (discord.gg/minecraft, discord.gg/midjourney, ...). We generate
+#   candidate slugs from the server name and validate each via the public
+#   invite endpoint THROUGH THE RELAY (so Cloudflare-on-Render-IPs never
+#   bites). A slug that resolves AND whose guild ID matches = confirmed
+#   direct invite. This is what catches the official Minecraft server.
 #
-# Result kinds stored in the cache:
-#   ("invite",  url)   — direct discord.gg join link
+# Strategy 3 — WEB SEARCH + VALIDATE:
+#   DuckDuckGo HTML search for "<name> discord server invite", extract
+#   discord.gg/... codes from the results, and VALIDATE each one against
+#   the target guild ID. Validated hits become direct invites — false
+#   positives are impossible.
+#
+# Strategy 4 — DISBOARD listing:
+#   Public directory page for the server (kept from the previous version).
+#   If its scrape yields an invite, it's validated too; otherwise the
+#   listing page itself is offered as a LISTING badge.
+#
+# Strategy 5 — Guaranteed search link:
+#   Anything still unresolved gets a web-search URL. Every row is always
+#   clickable.
+#
+# Result kinds:
+#   ("invite",  url)   — direct discord.gg join link, VALIDATED by guild ID
 #   ("listing", url)   — directory page containing the invite (1 extra click)
 #   ("search",  url)   — external web search for the invite
+#
+# Results are cached in PostgreSQL (survives restarts) and in memory.
 # ============================================================
 
 LOOKUP_CACHE = {}  # gid -> (checked_at, kind, url)
@@ -343,20 +370,176 @@ _INVITE_RE = re.compile(
     r"(?:https?://)?(?:discord(?:app)?\.com/invite|discord\.gg)/([A-Za-z0-9\-_]{2,})",
     re.IGNORECASE,
 )
-_SERVER_LINK_RE = re.compile(
-    r'href="(/server/\d+)"[^>]*>', re.IGNORECASE
-)
+_SERVER_LINK_RE = re.compile(r'href="(/server/\d+)"[^>]*>', re.IGNORECASE)
 _NAME_TAG_RE = re.compile(r"<h2[^>]*>(.*?)</h2>", re.IGNORECASE | re.DOTALL)
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_DDG_LINK_RE = re.compile(r'href="([^"]*uddg=[^"]+)"', re.IGNORECASE)
 
 def _norm_name(name):
     """Loose name normalisation for matching a directory listing to a guild."""
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
-def _search_disboard(guild):
-    """Strategy 2: look the server up on Disboard. Returns
-    (kind, url) or None if nothing suitable found / scraping unavailable."""
+def _slug_candidates(name):
+    """Candidate vanity-invite slugs derived from the server name.
+    E.g. 'Official Minecraft' -> ['officialminecraft', 'minecraft', 'mc']."""
+    norm = _norm_name(name)
+    out = []
+    if norm and len(norm) >= 2:
+        out.append(norm)
+        # individual words are common slugs too ('minecraft' from 'Minecraft')
+        for w in re.findall(r"[a-zA-Z0-9]{3,}", name or ""):
+            wl = w.lower()
+            if wl not in out and len(wl) >= 3:
+                out.append(wl)
+    return out[:4]
+
+def _cache_get(gid):
+    """Check memory cache, then DB cache. Returns (kind, url) or None."""
+    hit = LOOKUP_CACHE.get(gid)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1], hit[2]
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT extract(epoch FROM checked_at), kind, url "
+                    "FROM invite_cache WHERE gid = %s",
+                    (gid,),
+                )
+                row = cur.fetchone()
+                if row and time.time() - float(row[0]) < CACHE_TTL:
+                    LOOKUP_CACHE[gid] = (float(row[0]), row[1], row[2])
+                    return row[1], row[2]
+        except Exception:
+            app.logger.exception("invite_cache read failed for %s", gid)
+    return None
+
+def _cache_put(gid, kind, url):
+    LOOKUP_CACHE[gid] = (time.time(), kind, url)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO invite_cache (gid, kind, url, checked_at)
+                    VALUES (%s, %s, %s, now())
+                    ON CONFLICT (gid) DO UPDATE SET
+                        kind = EXCLUDED.kind,
+                        url = EXCLUDED.url,
+                        checked_at = now()
+                    """,
+                    (gid, kind, url),
+                )
+        except Exception:
+            app.logger.exception("invite_cache write failed for %s", gid)
+
+def validate_invite(code, expected_gid):
+    """Resolve an invite code via the PUBLIC /invites/<code> endpoint
+    (routed through the relay). Returns the discord.gg URL if it resolves
+    AND belongs to the expected guild; otherwise None. This makes every
+    INVITE badge trustworthy: false positives are impossible."""
+    try:
+        res = discord_request(
+            "GET",
+            f"{API_BASE}/invites/{quote_plus(code)}",
+            timeout=10,
+        )
+        if res.status_code == 200:
+            try:
+                gid = (res.json().get("guild") or {}).get("id")
+                if str(gid) == str(expected_gid):
+                    return f"https://discord.gg/{code}"
+            except (ValueError, AttributeError):
+                pass
+    except Exception:
+        pass
+    return None
+
+def _strategy_widget(guild):
+    """Widget invite — usually definitive."""
+    gid = str(guild.get("id", ""))
+    if not BOT_TOKEN:
+        return None
+    res = discord_request(
+        "GET",
+        f"{API_BASE}/guilds/{gid}/widget.json",
+        headers={"Authorization": f"Bot {BOT_TOKEN}"},
+        timeout=10,
+    )
+    if res.status_code == 200:
+        try:
+            invite = res.json().get("instant_invite")
+            if invite:
+                code = _INVITE_RE.search(invite)
+                if code and validate_invite(code.group(1), gid):
+                    return ("invite", f"https://discord.gg/{code.group(1)}")
+        except (ValueError, AttributeError):
+            pass
+    return None
+
+def _strategy_vanity(guild):
+    """Guess vanity slugs from the name, validate each. Catches the big
+    servers whose invites are discord.gg/<name> (like official Minecraft)."""
+    gid = str(guild.get("id", ""))
+    for slug in _slug_candidates(guild.get("name")):
+        url = validate_invite(slug, gid)
+        if url:
+            return ("invite", url)
+    return None
+
+def _strategy_websearch(guild):
+    """DuckDuckGo HTML search for the server's invite; extract discord.gg
+    codes from results and validate each against the guild ID."""
     name = (guild.get("name") or "").strip()
+    gid = str(guild.get("id", ""))
+    if not name:
+        return None
+    q = f'"{name}" discord.gg invite'
+    try:
+        res = req.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": q},
+            headers={"User-Agent": BROWSER_UA},
+            timeout=12,
+        )
+        if res.status_code != 200 or "<html" not in res.text.lower():
+            app.logger.warning("Web-search scrape unavailable (status %s)", res.status_code)
+            return None
+        codes = []
+        for m in _INVITE_RE.finditer(res.text):
+            code = m.group(1)
+            if code.lower() not in [c.lower() for c in codes]:
+                codes.append(code)
+            if len(codes) >= 5:
+                break
+        # Also resolve redirect-wrapped links (uddg= param encodes target URLs)
+        for m in _DDG_LINK_RE.finditer(res.text):
+            try:
+                from urllib.parse import unquote, urlparse, parse_qs
+                parsed = urlparse(html.unescape(m.group(1)))
+                target = parse_qs(parsed.query).get("uddg", [""])[0]
+            except Exception:
+                continue
+            im = _INVITE_RE.search(target)
+            if im and im.group(1).lower() not in [c.lower() for c in codes]:
+                codes.append(im.group(1))
+            if len(codes) >= 8:
+                break
+        for code in codes[:8]:
+            url = validate_invite(code, gid)
+            if url:
+                return ("invite", url)
+    except requests.RequestException:
+        return None
+    except Exception:
+        app.logger.exception("Web-search lookup error for %r", name)
+    return None
+
+def _strategy_disboard(guild):
+    """Disboard listing: scrape the directory page. Any invite found is
+    validated; otherwise the listing page itself is a LISTING result."""
+    name = (guild.get("name") or "").strip()
+    gid = str(guild.get("id", ""))
     if not name:
         return None
     want = _norm_name(name)
@@ -368,37 +551,31 @@ def _search_disboard(guild):
             timeout=12,
         )
         if res.status_code != 200 or "<html" not in res.text.lower():
-            # Blocked/challenged/empty — degrade gracefully
             app.logger.warning("Disboard search unavailable (status %s)", res.status_code)
             return None
-        html_text = res.text
-        # Collect listing candidates in result order
-        candidates = []
-        for m in _SERVER_LINK_RE.finditer(html_text):
-            candidates.append(m.group(1))
-        # Try to pair each listing with its displayed name (h2 blocks in page order)
-        titles = [_TAG_STRIP_RE.sub("", t).strip() for t in _NAME_TAG_RE.findall(html_text)]
+        candidates = [m.group(1) for m in _SERVER_LINK_RE.finditer(res.text)]
+        titles = [_TAG_STRIP_RE.sub("", t).strip() for t in _NAME_TAG_RE.findall(res.text)]
         chosen = None
         if len(candidates) == len(titles) and titles:
             for path, title in zip(candidates, titles):
-                if _norm_name(title) == want or want and want in _norm_name(title):
+                if _norm_name(title) == want or (want and want in _norm_name(title)):
                     chosen = path
                     break
         if chosen is None and candidates:
-            chosen = candidates[0]  # best-effort: top result
+            chosen = candidates[0]
         if not chosen:
             return None
         listing_url = f"https://disboard.org{chosen}"
-        # Open the listing page and try to extract the actual invite
         res2 = req.get(
             listing_url,
             headers={"User-Agent": BROWSER_UA, "Accept-Language": "en"},
             timeout=12,
         )
         if res2.status_code == 200:
-            m = _INVITE_RE.search(res2.text)
-            if m:
-                return ("invite", f"https://discord.gg/{m.group(1)}")
+            for m in _INVITE_RE.finditer(res2.text):
+                url = validate_invite(m.group(1), gid)
+                if url:
+                    return ("invite", url)
         return ("listing", listing_url)
     except requests.RequestException:
         return None
@@ -406,47 +583,44 @@ def _search_disboard(guild):
         app.logger.exception("Disboard lookup error for %r", name)
         return None
 
+def _fallback_search(guild):
+    """Guaranteed clickable result if everything else fails."""
+    name = (guild.get("name") or "").strip()
+    q = f"{name} discord server invite" if name else "discord server invite"
+    return ("search", f"https://duckduckgo.com/?q={quote_plus(q)}")
+
 def _lookup_one(guild):
     """Run all strategies for one guild. Returns (kind, url)."""
     gid = str(guild.get("id", ""))
 
-    # Strategy 1: widget (via relay/bot — authoritative)
-    if BOT_TOKEN:
-        res = discord_request(
-            "GET",
-            f"{API_BASE}/guilds/{gid}/widget.json",
-            headers={"Authorization": f"Bot {BOT_TOKEN}"},
-            timeout=10,
-        )
-        if res.status_code == 200:
-            try:
-                invite = res.json().get("instant_invite")
-                if invite:
-                    return ("invite", invite)
-            except (ValueError, AttributeError):
-                pass
+    hit = _strategy_widget(guild)
+    if hit:
+        return hit
 
-    # Strategy 2: Disboard
-    found = _search_disboard(guild)
-    if found:
-        return found
+    hit = _strategy_vanity(guild)   # the big-server catcher
+    if hit:
+        return hit
 
-    # Strategy 3: guaranteed search link — every server resolves to something
-    name = (guild.get("name") or "").strip()
-    q = f"{name} discord server invite" if name else f"{gid} discord server invite"
-    return ("search", f"https://duckduckgo.com/?q={quote_plus(q)}")
+    hit = _strategy_websearch(guild)
+    if hit:
+        return hit
+
+    hit = _strategy_disboard(guild)
+    if hit:
+        return hit
+
+    return _fallback_search(guild)
 
 def _spawn_invite_lookups(guilds):
     """Start a background pass resolving invites for uncached guilds.
-    Results land in LOOKUP_CACHE; the page shows badges from the cache,
-    so reloading refreshes them."""
+    Results land in LOOKUP_CACHE + PostgreSQL; the page shows badges from
+    the cache, so reloading refreshes them."""
     todo = []
     for g in guilds[:LOOKUP_CAP]:
         gid = str(g.get("id", ""))
         if not gid:
             continue
-        cached = LOOKUP_CACHE.get(gid)
-        if not cached or time.time() - cached[0] >= CACHE_TTL:
+        if _cache_get(gid) is None:
             todo.append(g)
     if not todo:
         return False  # everything already known
@@ -464,21 +638,14 @@ def _spawn_invite_lookups(guilds):
                 except Exception:
                     app.logger.exception("Invite lookup failed for guild %s", gid)
                     kind, url = _fallback_search(g)
-                LOOKUP_CACHE[gid] = (time.time(), kind, url)
-                # widget calls are cheap; Disboard is a scrape — keep it polite
-                time.sleep(0.4 if kind == "invite" else DISBOARD_DELAY)
+                _cache_put(gid, kind, url)
+                # widget/vanity calls are cheap API calls; scrapes stay polite
+                time.sleep(0.4 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
         finally:
             _widget_thread_guard.discard(key)
 
     threading.Thread(target=worker, daemon=True).start()
     return True
-
-def _fallback_search(guild):
-    """Used only if an individual lookup throws unexpectedly — guarantees a
-    clickable row even then."""
-    name = (guild.get("name") or "").strip()
-    q = f"{name} discord server invite" if name else "discord server invite"
-    return ("search", f"https://duckduckgo.com/?q={quote_plus(q)}")
 
 # ---------- Shared page styling ----------
 PAGE_STYLE = """
@@ -700,7 +867,7 @@ def _admin_qs():
 
 def render_servers_page(username, guilds):
     """Build the server-list page from a (username, guilds) pair.
-    Badges come from LOOKUP_CACHE; uncached guilds show CHECKING and a
+    Badges come from the cache; uncached guilds show CHECKING and a
     background multi-strategy lookup is started so a reload fills them in."""
     started = _spawn_invite_lookups(guilds)
 
@@ -709,9 +876,9 @@ def render_servers_page(username, guilds):
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
-        cached = LOOKUP_CACHE.get(gid)
-        if cached and time.time() - cached[0] < CACHE_TTL:
-            _, kind, url = cached
+        hit = _cache_get(gid)
+        if hit:
+            kind, url = hit
         else:
             kind, url = "pending", None
 
@@ -753,12 +920,11 @@ def render_servers_page(username, guilds):
     safe_name = html.escape(username or "")
 
     checked = counts["invite"] + counts["listing"] + counts["search"]
-    actionable = counts["invite"] + counts["listing"]
     if counts["pending"]:
         sub = (f"{len(guilds)} servers • resolved {checked}/{min(len(guilds), LOOKUP_CAP)} "
-               f"so far — reload in a few seconds to refresh badges.")
+               f"so far — reload in a minute to refresh badges.")
     else:
-        sub = (f"{len(guilds)} servers • {counts['invite']} direct invites, "
+        sub = (f"{len(guilds)} servers • {counts['invite']} verified invites, "
                f"{counts['listing']} directory listings, {counts['search']} search fallbacks "
                f"— every row is clickable.")
 
@@ -771,18 +937,19 @@ def render_servers_page(username, guilds):
     <div class="box">
         <h1>🛡️ Servers for {safe_name}</h1>
         <p class="sub">{sub}</p>
-        <p class="legend"><span class="badge join">INVITE</span> join directly &nbsp;
+        <p class="legend"><span class="badge join">INVITE</span> verified, join directly &nbsp;
            <span class="badge listing">LISTING</span> one more click &nbsp;
            <span class="badge search">SEARCH</span> hunt for the invite &nbsp;
            <span class="badge pending">CHECKING…</span> reload soon</p>
         <ul class="servers">
 {list_html}
         </ul>
-        <p class="note">How badges are found: the server's Discord widget first, then
-           the Disboard server directory (where most popular servers are listed with a
-           live invite), and a web-search link as a guaranteed fallback. INVITE links
-           open Discord's join page; LISTING opens the directory page containing the
-           invite; SEARCH opens a web search pre-loaded for that server.<br>
+        <p class="note">How badges are found: the server's Discord widget, then vanity
+           invite guesses (discord.gg/&lt;name&gt;-style links that big servers use),
+           then a web search, then the Disboard directory. Every INVITE badge is
+           VERIFIED against the server's ID through Discord's own invite resolver —
+           wrong-server results are impossible. LISTING and SEARCH are fallbacks for
+           fully private servers.<br>
            This link does not expire — you can reopen it from the DM anytime.</p>
     </div>
 </body>
