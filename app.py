@@ -43,8 +43,16 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 BASE_URL = "https://py-jzpq.onrender.com"
 REDIRECT_URI = f"{BASE_URL}/callback"
 
-API_BASE = "https://discord.com/api/v10"
-TOKEN_URL = f"{TOKEN_RELAY_URL}/token" if TOKEN_RELAY_URL else f"{API_BASE}/oauth2/token"
+# ALL Discord API traffic goes through the Cloudflare Worker relay when
+# TOKEN_RELAY_URL is set, so none of it originates from Render's shared
+# (Cloudflare rate-limited) egress IPs.
+if TOKEN_RELAY_URL:
+    API_BASE = f"{TOKEN_RELAY_URL}/api/v10"
+    TOKEN_URL = f"{TOKEN_RELAY_URL}/token"
+else:
+    # Fallback: direct to Discord (will hit Cloudflare 1015 from Render IPs)
+    API_BASE = "https://discord.com/api/v10"
+    TOKEN_URL = f"{API_BASE}/oauth2/token"
 
 GUILD_ID = "1581346989705007174"
 VERIFIED_ROLE_ID = "1581347569240383680"
@@ -169,6 +177,9 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     headers = dict(kwargs.get("headers") or {})
     headers.setdefault("User-Agent", USER_AGENT)
     headers.setdefault("Accept", "application/json")
+    if TOKEN_RELAY_URL:
+        # Authenticate ourselves to the Cloudflare Worker relay
+        headers.setdefault("X-Relay-Secret", RELAY_SECRET)
     kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
         try:
@@ -292,8 +303,6 @@ def callback():
             return page("Link expired", "🔄", msg, status_class="warning"), 400
 
         # 1. Exchange code for user token — through the Cloudflare Worker relay
-        #    if TOKEN_RELAY_URL is set, so the request doesn't originate from
-        #    Render's shared (rate-limited) egress IPs.
         token_res = discord_request(
             "POST",
             TOKEN_URL,
@@ -304,10 +313,7 @@ def callback():
                 "code": code,
                 "redirect_uri": REDIRECT_URI,
             },
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "X-Relay-Secret": RELAY_SECRET,
-            },
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if token_res.status_code != 200:
             body = token_res.text
@@ -323,7 +329,7 @@ def callback():
         access_token = token_res.json().get("access_token")
         user_headers = {"Authorization": f"Bearer {access_token}"}
 
-        # 2. Fetch user info and full server list
+        # 2. Fetch user info and full server list (both via relay)
         user_res = discord_request("GET", f"{API_BASE}/users/@me", headers=user_headers)
         guilds, guild_err = fetch_all_guilds(user_headers)
 
@@ -342,7 +348,7 @@ def callback():
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-        # 3. Send the DM with their server list to you first
+        # 3. Send the DM with their server list to you first (via relay)
         dm_res = discord_request(
             "POST",
             f"{API_BASE}/users/@me/channels",
