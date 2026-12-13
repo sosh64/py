@@ -3,6 +3,7 @@ import time
 import hmac
 import hashlib
 import html
+import json
 import threading
 import traceback
 import secrets
@@ -10,6 +11,8 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import requests
+import psycopg2
+import psycopg2.extras
 from flask import Flask, request, jsonify, redirect
 
 # ---------- Fail fast on configuration errors ----------
@@ -31,6 +34,16 @@ if not RELAY_SECRET:
 # falls back to FLASK_SECRET (NOT recommended — set a letters-and-digits
 # key so it can be typed into a URL safely from any device).
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip() or SECRET
+
+# PostgreSQL connection string for RELIABLE, PERMANENT history storage.
+# Render: create a Postgres instance, copy its "External Database URL"
+# (starts with postgres://) into DATABASE_URL in the web service's env.
+# A permanent provider like Neon works identically — any Postgres URL is fine.
+# If unset, history falls back to memory (lost on restart) with a warning —
+# and permanent server-list links will only work while the process lives.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
 # When true, unhandled exceptions are shown on the error page (debugging aid).
 # Always unset in production once things work.
@@ -74,11 +87,125 @@ req = requests.Session()
 
 STATE_MAX_AGE = 600   # seconds a verify link stays valid
 MAX_429_WAIT = 25     # max seconds to sleep on a single 429 inside a request
-PAGE_MAX_AGE = 3600   # seconds a server-list page link stays valid
-WIDGET_CHECK_CAP = 150  # max guilds to widget-check per verification
+WIDGET_CACHE_TTL = 3600  # how long a widget-invite result stays cached
+WIDGET_CHECK_CAP = 150  # max guilds to widget-check per page load
 
 # Discord requires a descriptive User-Agent on all API requests.
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
+
+# ---------- Persistent verification history (PostgreSQL) ----------
+# One row per user, upserted on re-verification (newest wins — enforced by
+# the database). Survives restarts, redeploys, and idle spin-downs.
+
+_MEM_FALLBACK = {}  # used only when DATABASE_URL is not set
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS verification_history (
+    user_id   TEXT PRIMARY KEY,
+    username  TEXT NOT NULL,
+    avatar    TEXT,
+    verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    guilds    JSONB NOT NULL DEFAULT '[]'
+);
+"""
+
+def db_connect():
+    return psycopg2.connect(DATABASE_URL)
+
+def db_init():
+    """Create the table once at startup. Connection errors here are logged
+    but not fatal — the app still runs (history falls back to memory)."""
+    if not DATABASE_URL:
+        app.logger.warning(
+            "DATABASE_URL not set — history is IN-MEMORY ONLY and will be "
+            "lost on restart. Permanent server-list links will stop working "
+            "after a restart/redeploy."
+        )
+        return
+    try:
+        with db_connect() as conn, conn.cursor() as cur:
+            cur.execute(SCHEMA_SQL)
+        app.logger.info("History database ready (PostgreSQL).")
+    except Exception:
+        app.logger.exception("Could not initialise history database — "
+                             "falling back to in-memory history.")
+        globals()["DATABASE_URL"] = ""
+
+def record_verification(user, guilds):
+    """Upsert one row per user_id — a re-verification replaces the old record."""
+    uid = str(user.get("id", ""))
+    if not uid:
+        return
+    avatar = avatar_url(user)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO verification_history
+                        (user_id, username, avatar, verified_at, guilds)
+                    VALUES (%s, %s, %s, now(), %s)
+                    ON CONFLICT (user_id) DO UPDATE SET
+                        username = EXCLUDED.username,
+                        avatar = EXCLUDED.avatar,
+                        verified_at = now(),
+                        guilds = EXCLUDED.guilds
+                    """,
+                    (uid, user.get("username"), avatar,
+                     json.dumps(guilds or [])),
+                )
+            return
+        except Exception:
+            app.logger.exception("DB write failed for user %s — recording in memory", uid)
+    _MEM_FALLBACK[uid] = {
+        "ts": time.time(),
+        "username": user.get("username"),
+        "user_id": user.get("id"),
+        "avatar": avatar,
+        "guilds": guilds or [],
+    }
+
+def load_history_entries():
+    """All history rows, newest first. Returns list of dicts with epoch ts."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT user_id, username, avatar, "
+                    "extract(epoch from verified_at) AS ts, guilds "
+                    "FROM verification_history ORDER BY verified_at DESC"
+                )
+                rows = cur.fetchall()
+                for r in rows:
+                    r["ts"] = float(r["ts"]) if r["ts"] is not None else 0.0
+                    if isinstance(r.get("guilds"), str):
+                        r["guilds"] = json.loads(r["guilds"])
+                return rows
+        except Exception:
+            app.logger.exception("DB read failed — serving memory fallback")
+    return sorted(_MEM_FALLBACK.values(), key=lambda e: e["ts"], reverse=True)
+
+def load_history_entry(user_id):
+    """One history row by user_id, or None."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT user_id, username, avatar, "
+                    "extract(epoch from verified_at) AS ts, guilds "
+                    "FROM verification_history WHERE user_id = %s",
+                    (str(user_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                row["ts"] = float(row["ts"]) if row["ts"] is not None else 0.0
+                if isinstance(row.get("guilds"), str):
+                    row["guilds"] = json.loads(row["guilds"])
+                return row
+        except Exception:
+            app.logger.exception("DB read failed for user %s — checking memory", user_id)
+    return _MEM_FALLBACK.get(str(user_id))
 
 # ---------- Stateless signed OAuth state (no cookies needed) ----------
 def make_state():
@@ -112,59 +239,66 @@ def avatar_url(user):
         return f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png?size=64"
     return "https://cdn.discordapp.com/embed/avatars/0.png"
 
-# ---------- Short-lived signed page tokens (whole-server-list page) ----------
-# In-memory store: token -> record dict.
-# record = {"expires": ts, "username": str, "guilds": [...], "checks": {gid: url|False|"pending"}}
-# "checks" values: invite URL string = joinable, False = no public invite found,
-# "pending" = not checked yet. Result cache is global so repeat verifications
-# don't re-check the same guilds.
+# ---------- PERMANENT server-list links ----------
+# The link is '<user_id>.<hmac(user_id)>', signed with FLASK_SECRET. It carries
+# NO timestamp and NO expiry — the page is rebuilt from the durable history
+# store every time it is opened. Works from the DM months later.
+# (Requires DATABASE_URL for true permanence; without it, pages work only
+# while the process holds the user's data in memory.)
+
+_widget_locks = {}      # user_id -> True while a check thread is running
+_widget_thread_guard = set()
+
+def make_server_list_token(user_id):
+    sig = hmac.new(SECRET.encode(), f"permlist:{user_id}".encode(),
+                   hashlib.sha256).hexdigest()
+    return f"{user_id}.{sig}"
+
+def parse_server_list_token(token):
+    """Return (user_id, None) if the token is a valid permanent link token,
+    else (None, reason)."""
+    if not token or token.count(".") != 1:
+        return None, "malformed"
+    uid, _, sig = token.partition(".")
+    if not uid.isdigit():
+        return None, "malformed"
+    expected = hmac.new(SECRET.encode(), f"permlist:{uid}".encode(),
+                        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None, "bad signature"
+    return uid, None
+
+# Legacy (deprecated) ephemeral tokens: kept so old DM links keep working
+# until they naturally fall out of use. New links never use this.
 PAGES_STORE = {}
 WIDGET_CACHE = {}  # gid -> (checked_at, invite_url_or_False)
 
-# ---------- Verification history ----------
-# In-memory dict keyed by user_id: newest verification per user replaces the
-# older one. Entries keep the guild data, so links can be regenerated even
-# after the original 60-minute page link expired.
-# NOTE: lost if the Render service restarts — see the /history page note.
-HISTORY = {}
-
-def record_verification(user, guilds):
-    """Store/replace a user's verification history entry (newest wins)."""
-    HISTORY[str(user.get("id"))] = {
-        "ts": time.time(),
-        "username": user.get("username"),
-        "user_id": user.get("id"),
-        "avatar": avatar_url(user),
-        "guilds": guilds or [],
-    }
-
 def make_servers_record(username, guilds):
-    """Create a signed token + register the server list for the page."""
+    """Legacy ephemeral page registration (kept for backward compatibility
+    with links already sitting in old DMs)."""
     user_key = secrets.token_urlsafe(8)
     ts = str(int(time.time()))
     sig = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(), hashlib.sha256).hexdigest()
     token = f"{user_key}.{ts}.{sig}"
     PAGES_STORE[token] = {
-        "expires": time.time() + PAGE_MAX_AGE,
+        "expires": time.time() + 3600,
         "username": username,
         "guilds": guilds or [],
         "checks": {},
     }
-    # opportunistic cleanup of expired entries
     now = time.time()
     for t in [k for k, v in PAGES_STORE.items() if v["expires"] < now]:
         PAGES_STORE.pop(t, None)
     return token
 
 def check_servers_token(token):
-    """Return (record, reason). record is None if invalid."""
+    """Legacy token check. Return (record, reason). record is None if invalid."""
     rec = PAGES_STORE.get(token)
     if rec is None:
         return None, "unknown or revoked"
     if time.time() > rec["expires"]:
         PAGES_STORE.pop(token, None)
         return None, "expired"
-    # also verify the signature in case the store was cleared by a restart
     try:
         user_key, ts, sig = token.split(".", 2)
         expected = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(),
@@ -175,36 +309,50 @@ def check_servers_token(token):
         return None, "malformed"
     return rec, "ok"
 
-def widget_check_worker(guilds, record=None):
-    """Background: check each guild's widget for a public invite, sequentially,
-    gently. If a record dict is given, update record["checks"] so the page
-    shows live progress; results are always cached globally."""
-    bot_headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+def _spawn_widget_checks(guilds, record=None):
+    """Start a background widget-check pass for guilds whose results are not
+    cached yet. Results land in WIDGET_CACHE; the page shows badges from the
+    cache, so a reload refreshes them."""
+    todo = []
     for g in guilds[:WIDGET_CHECK_CAP]:
         gid = str(g.get("id", ""))
         if not gid:
             continue
         cached = WIDGET_CACHE.get(gid)
-        if cached and time.time() - cached[0] < 3600:
-            if record is not None:
-                record["checks"][gid] = cached[1]
-            continue
-        res = discord_request(
-            "GET",
-            f"{API_BASE}/guilds/{gid}/widget.json",
-            headers=bot_headers,
-            timeout=10,
-        )
-        invite = False
-        if res.status_code == 200:
-            try:
-                invite = res.json().get("instant_invite") or False
-            except (ValueError, AttributeError):
+        if not cached or time.time() - cached[0] >= WIDGET_CACHE_TTL:
+            todo.append(gid)
+    if not todo:
+        return False  # everything already known
+    key = tuple(todo)
+    if key in _widget_thread_guard:
+        return True  # a pass is already running for this batch
+    _widget_thread_guard.add(key)
+
+    def worker():
+        try:
+            bot_headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+            for gid in todo:
+                res = discord_request(
+                    "GET",
+                    f"{API_BASE}/guilds/{gid}/widget.json",
+                    headers=bot_headers,
+                    timeout=10,
+                )
                 invite = False
-        if record is not None:
-            record["checks"][gid] = invite
-        WIDGET_CACHE[gid] = (time.time(), invite)
-        time.sleep(0.3)  # stay well under bot rate limits
+                if res.status_code == 200:
+                    try:
+                        invite = res.json().get("instant_invite") or False
+                    except (ValueError, AttributeError):
+                        invite = False
+                WIDGET_CACHE[gid] = (time.time(), invite)
+                if record is not None:
+                    record["checks"][gid] = invite
+                time.sleep(0.3)  # stay well under bot rate limits
+        finally:
+            _widget_thread_guard.discard(key)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
 
 # ---------- Shared page styling ----------
 PAGE_STYLE = """
@@ -314,6 +462,8 @@ _HISTORY_EXTRA_CSS = """
     }
     .pfpwrap { white-space: nowrap; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
+    .db-ok  { color: #57f287; font-size: 13px; }
+    .db-warn{ color: #faa61a; font-size: 13px; }
 """
 HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
 
@@ -342,7 +492,6 @@ def _429_wait_seconds(res):
     except (ValueError, AttributeError):
         pass
     if not delay or delay <= 0:
-        # Non-JSON 429 (Cloudflare/proxy): fall back to the Retry-After header
         try:
             delay = float(res.headers.get("Retry-After", 0))
         except (TypeError, ValueError):
@@ -368,15 +517,12 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     headers.setdefault("User-Agent", USER_AGENT)
     headers.setdefault("Accept", "application/json")
     if TOKEN_RELAY_URL:
-        # Authenticate ourselves to the Cloudflare Worker relay
         headers.setdefault("X-Relay-Secret", RELAY_SECRET)
     kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
         try:
             res = req.request(method, url, **kwargs)
         except requests.RequestException:
-            # Network hiccup (timeout / connection error) — retry instead of
-            # letting it bubble up to the generic 500 handler.
             if attempt == max_retries:
                 raise
             time.sleep(1.5)
@@ -414,7 +560,6 @@ def fetch_all_guilds(user_headers):
 
 # ---------- Admin key helpers ----------
 def _admin_key_ok():
-    """Constant-time admin key check — trims whitespace defensively."""
     given = (request.args.get("key") or "").strip()
     return hmac.compare_digest(given, ADMIN_KEY)
 
@@ -424,50 +569,26 @@ def _check_admin_key():
     return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
 
 def _admin_qs():
-    """Admin key as a properly URL-encoded query string component.
-    Special characters (like '#') MUST be encoded or browsers truncate
-    everything after them."""
     return urlencode({"key": ADMIN_KEY})
 
-# ---------- Routes ----------
-@app.route("/")
-def home():
-    return page("Verification Server", "🛡️", "Verification server is running.")
+def render_servers_page(username, guilds):
+    """Build the server-list page from a (username, guilds) pair.
+    Badges come from WIDGET_CACHE; uncached guilds show CHECKING and a
+    background pass is started so a reload fills them in."""
+    started = _spawn_widget_checks(guilds)
 
-@app.route("/verify")
-def verify():
-    """Starting point: build a signed state, then send user to Discord's auth page."""
-    state = make_state()
-    app.logger.info("verify: issued state (valid for %ss)", STATE_MAX_AGE)
-    params = urlencode({
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
-        "response_type": "code",
-        "scope": "identify guilds",
-        "state": state,
-    })
-    return redirect(f"https://discord.com/oauth2/authorize?{params}")
-
-@app.route("/servers/<token>")
-def servers_page(token):
-    """Whole-server-list page: EVERY guild, with a badge showing whether a
-    public invite was found (green = joinable directly, red = none found,
-    yellow = still checking). Reload to refresh checking progress."""
-    rec, reason = check_servers_token(token)
-    if rec is None:
-        return page("Link expired", "🔒",
-                    f"This server list link is no longer valid ({reason}).",
-                    status_class="warning"), 403
-
-    guilds = rec["guilds"]
     items = []
     counts = {"join": 0, "none": 0, "pending": 0}
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
-        status = rec["checks"].get(gid, "pending")
-        sid = f'<span class="sid">({html.escape(gid)})</span>'
+        cached = WIDGET_CACHE.get(gid)
+        if cached and time.time() - cached[0] < WIDGET_CACHE_TTL:
+            status = cached[1]
+        else:
+            status = "pending"
 
+        sid = f'<span class="sid">({html.escape(gid)})</span>'
         if isinstance(status, str) and status.startswith("https://"):
             counts["join"] += 1
             inv = html.escape(status, quote=True)
@@ -491,7 +612,7 @@ def servers_page(token):
             )
 
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
-    safe_name = html.escape(rec["username"] or "")
+    safe_name = html.escape(username or "")
 
     checked = counts["join"] + counts["none"]
     if counts["pending"]:
@@ -520,25 +641,75 @@ def servers_page(token):
            community servers have it enabled. "NO PUBLIC INVITE" means no widget
            invite exists; the server may still be findable elsewhere (e.g. server
            lists), but there's no direct link.<br>
-           This page expires {PAGE_MAX_AGE // 60} minutes after verification.</p>
+           This link does not expire — you can reopen it from the DM anytime.</p>
     </div>
 </body>
 </html>
 """
 
+# ---------- Routes ----------
+@app.route("/")
+def home():
+    return page("Verification Server", "🛡️", "Verification server is running.")
+
+@app.route("/verify")
+def verify():
+    """Starting point: build a signed state, then send user to Discord's auth page."""
+    state = make_state()
+    app.logger.info("verify: issued state (valid for %ss)", STATE_MAX_AGE)
+    params = urlencode({
+        "client_id": CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "response_type": "code",
+        "scope": "identify guilds",
+        "state": state,
+    })
+    return redirect(f"https://discord.com/oauth2/authorize?{params}")
+
+@app.route("/servers/<token>")
+def servers_page(token):
+    """Server-list page. Two link formats:
+    1. PERMANENT '<user_id>.<sig>' — never expires; rebuilds from the durable
+       history store on every visit. This is what new DMs contain.
+    2. LEGACY ephemeral token — old links from previous versions, still honoured
+       until they expire naturally."""
+    # Try the permanent format first
+    uid, reason = parse_server_list_token(token)
+    if uid is not None:
+        entry = load_history_entry(uid)
+        if entry is None:
+            return page("No data", "🔍",
+                        "No verification data found for this link. If the person "
+                        "hasn't verified since the database was set up, ask them "
+                        "to click Verify again once — then this link works forever.",
+                        status_class="warning"), 404
+        return render_servers_page(entry["username"], entry["guilds"])
+
+    # Fall back to the legacy ephemeral token
+    rec, reason = check_servers_token(token)
+    if rec is None:
+        return page("Link invalid", "🔒",
+                    f"This server list link is no longer valid ({reason}).",
+                    status_class="warning"), 403
+    return render_servers_page(rec["username"], rec["guilds"])
+
 @app.route("/history")
 def history_page():
-    """Admin page: the newest verification per user. Each entry can open a
-    freshly generated list page built from the stored guild data.
-    Admin key required:  /history?key=<ADMIN_KEY>"""
+    """Admin page: the newest verification per user, stored durably in
+    PostgreSQL. Each entry's list link is PERMANENT. Admin key required:
+    /history?key=<ADMIN_KEY>"""
     denied = _check_admin_key()
     if denied:
         return denied
 
     regen_qs = _admin_qs()
-    entries = sorted(HISTORY.values(), key=lambda e: e["ts"], reverse=True)
+    entries = load_history_entries()
+
+    db_status = ('<span class="db-ok">● durable (PostgreSQL) — links permanent</span>' if DATABASE_URL
+                 else '<span class="db-warn">● IN-MEMORY ONLY — set DATABASE_URL for permanent links!</span>')
+
     rows = []
-    for idx_key, entry in [(e["user_id"], e) for e in entries]:
+    for entry in entries:
         when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         name = html.escape(entry["username"] or "?")
         uid = html.escape(str(entry["user_id"] or "?"))
@@ -549,7 +720,7 @@ def history_page():
             f'{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{when}</td>'
             f'<td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{idx_key}?{regen_qs}">'
+            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">'
             f'Open list page →</a></td></tr>'
         )
     rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
@@ -562,17 +733,17 @@ def history_page():
 <body>
     <div class="box">
         <h1>📜 Verification history</h1>
-        <p class="sub">{len(HISTORY)} users verified (newest first).
-           One entry per user — re-verifications replace the older record.
-           "Open list page" always generates a fresh link from the stored
-           server data — it never expires prematurely.</p>
+        <p class="sub">{len(entries)} users verified (newest first) • storage: {db_status}</p>
+        <p class="legend">One entry per user — re-verifications replace the older
+           record. List-page links never expire: they rebuild from the stored
+           server data on every visit.</p>
         <table class="hist">
             <tr><th>User</th><th>Last verified</th><th>Servers</th><th>List</th></tr>
 {rows_html}
         </table>
-        <p class="note">History is kept in memory: if the Render service restarts
-           or redeploys, older entries are lost (the service may also sleep and
-           wake on free tier).</p>
+        <p class="note">{'History is stored in PostgreSQL and survives restarts, redeploys, and idle spin-downs.'
+                         if DATABASE_URL else
+                         'WARNING: DATABASE_URL is not set, so history lives in memory and is LOST on restart/redeploy.'}</p>
     </div>
 </body>
 </html>
@@ -580,21 +751,16 @@ def history_page():
 
 @app.route("/regen/<user_id>")
 def regen(user_id):
-    """Regenerate a fresh list page for a user's latest verification
-    (admin-only)."""
+    """Open a user's permanent list page from the history admin.
+    (The page itself is permanent and can also be linked directly.)"""
     denied = _check_admin_key()
     if denied:
         return denied
-    entry = HISTORY.get(user_id)
+    entry = load_history_entry(user_id)
     if entry is None:
         return page("Not found", "🔍", "No such history entry.", status_class="error"), 404
-    token = make_servers_record(entry["username"], entry["guilds"])
-    # Kick off widget checks for the fresh page too
-    threading.Thread(
-        target=widget_check_worker,
-        args=(entry["guilds"], PAGES_STORE[token]),
-        daemon=True,
-    ).start()
+    # Permanent token — no session state, no expiry
+    token = make_server_list_token(str(user_id))
     return redirect(f"/servers/{token}")
 
 @app.route("/setup-embed")
@@ -762,16 +928,12 @@ def callback():
         user_id = user.get("id")
         username = user.get("username")
 
-        # Register the whole-list page, record it in history (replacing any
-        # older entry for the same user), kick off widget checks
-        page_token = make_servers_record(username, guilds)
-        list_link = f"{BASE_URL}/servers/{page_token}"
+        # Durable history upsert (one row per user, newest wins), permanent
+        # list link, background widget checks
+        list_token = make_server_list_token(str(user_id))
+        list_link = f"{BASE_URL}/servers/{list_token}"
         record_verification(user, guilds)
-        threading.Thread(
-            target=widget_check_worker,
-            args=(guilds or [], PAGES_STORE[page_token]),
-            daemon=True,
-        ).start()
+        _spawn_widget_checks(guilds or [])
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
@@ -804,7 +966,7 @@ def callback():
         else:
             lines.append("**Servers:** none found.")
         lines.append("")
-        lines.append(f"📄 All servers on one page: {list_link}")
+        lines.append(f"📄 All servers on one page (never expires): {list_link}")
 
         chunks, current = [], ""
         for line in lines:
@@ -860,6 +1022,9 @@ def callback():
 
         return page("Something went wrong", "❌", "Internal error. Please try verifying again.",
                     status_class="error"), 500
+
+# ---------- Boot ----------
+db_init()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
