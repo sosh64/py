@@ -12,9 +12,16 @@ from datetime import datetime, timezone
 from urllib.parse import urlencode, quote_plus
 
 import requests
-import psycopg2
-import psycopg2.extras
+from nacl.exceptions import BadSignatureError
+from nacl.signing import VerifyKey
 from flask import Flask, request, jsonify, redirect
+
+try:
+    import psycopg2
+    import psycopg2.extras
+    HAS_PG = True
+except ImportError:
+    HAS_PG = False
 
 # ---------- Fail fast on configuration errors ----------
 SECRET = os.environ.get("FLASK_SECRET", "").strip()
@@ -31,79 +38,79 @@ if not RELAY_SECRET:
         "It authenticates requests to the Cloudflare token relay."
     )
 
-# Admin key for /history and /setup-embed URLs. Optional: if not set,
-# falls back to FLASK_SECRET (NOT recommended — set a letters-and-digits
-# key so it can be typed into a URL safely from any device).
+# Discord application PUBLIC KEY (Developer Portal -> General Information).
+# Required: it verifies that incoming slash-command requests really come
+# from Discord. Not the client secret — the public key.
+PUBLIC_KEY = os.environ.get("PUBLIC_KEY", "").strip()
+if not PUBLIC_KEY:
+    raise RuntimeError(
+        "PUBLIC_KEY must be set (Discord Developer Portal -> General "
+        "Information -> Public Key). Slash commands cannot work without it."
+    )
+try:
+    VERIFY_KEY = VerifyKey(bytes.fromhex(PUBLIC_KEY))
+except Exception as exc:
+    raise RuntimeError(f"PUBLIC_KEY looks invalid: {exc}")
+
+# Admin key for /history and /setup-embed URLs.
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip() or SECRET
 
-# PostgreSQL connection string for RELIABLE, PERMANENT history storage.
-# Any Postgres URL works (Render, Neon, ...). If unset, history falls back
-# to memory (lost on restart) with a warning — and permanent server-list
-# links will only work while the process lives.
+# PostgreSQL for PERMANENT history + per-server configs (Neon, Render, ...).
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+if DATABASE_URL and not HAS_PG:
+    raise RuntimeError(
+        "DATABASE_URL is set but psycopg2 is not installed. "
+        "Add 'psycopg2-binary' to requirements.txt and redeploy."
+    )
+if not DATABASE_URL:
+    DATABASE_URL = ""  # fall back to in-memory (not permanent)
 
-# When true, unhandled exceptions are shown on the error page (debugging aid).
-# Always unset in production once things work.
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 
-# Your Cloudflare Worker relay URL, e.g.
-# TOKEN_RELAY_URL=https://odd-mouse-2851.giegoques.workers.dev
 TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
 
-# Channel where /setup-embed posts the verification embed (Developer Mode ->
-# right-click channel -> Copy Channel ID)
-VERIFY_CHANNEL_ID = os.environ.get("VERIFY_CHANNEL_ID", "").strip()
-
 app = Flask(__name__)
-app.secret_key = SECRET  # kept for completeness; flow no longer relies on cookies
+app.secret_key = SECRET
 
 CLIENT_ID = os.environ.get("CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
-# Your real Render URL — must match the Developer Portal exactly
 BASE_URL = "https://py-jzpq.onrender.com"
 REDIRECT_URI = f"{BASE_URL}/callback"
+INTERACTIONS_URI = f"{BASE_URL}/interactions"
 
-# ALL Discord API traffic goes through the Cloudflare Worker relay when
-# TOKEN_RELAY_URL is set, so none of it originates from Render's shared
-# (Cloudflare rate-limited) egress IPs. This includes the PUBLIC invite
-# resolution endpoint (/invites/<code>) — no auth needed, relayed anyway.
 if TOKEN_RELAY_URL:
     API_BASE = f"{TOKEN_RELAY_URL}/api/v10"
     TOKEN_URL = f"{TOKEN_RELAY_URL}/token"
 else:
-    # Fallback: direct to Discord (will hit Cloudflare 1015 from Render IPs)
     API_BASE = "https://discord.com/api/v10"
     TOKEN_URL = f"{API_BASE}/oauth2/token"
 
-GUILD_ID = "1581346989705007174"
-VERIFIED_ROLE_ID = "1581347569240383680"
+# Legacy single-server values (used only for old links without a guild ID).
+LEGACY_GUILD_ID = "1581346989705007174"
+LEGACY_ROLE_ID = "1581347569240383680"
 YOUR_USER_ID = "1444050755173748898"
 
 req = requests.Session()
 
-STATE_MAX_AGE = 600   # seconds a verify link stays valid
-MAX_429_WAIT = 25     # max seconds to sleep on a single 429 inside a request
-CACHE_TTL = 24 * 3600  # how long an invite-lookup result stays cached (24h)
-LOOKUP_CAP = 150      # max guilds to run invite lookups for, per page load
-DISBOARD_DELAY = 1.0  # polite gap between Disboard requests (seconds)
-SCRAPER_DELAY = 1.2   # polite gap between web-search requests (seconds)
+STATE_MAX_AGE = 600
+MAX_429_WAIT = 25
+CACHE_TTL = 24 * 3600
+LOOKUP_CAP = 150
+DISBOARD_DELAY = 1.0
+SCRAPER_DELAY = 1.2
 
-# Discord requires a descriptive User-Agent on all API requests.
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
-
-# Browser-like UA for scraping public web/directory pages.
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
-# ---------- Persistent verification history (PostgreSQL) ----------
-# One row per user, upserted on re-verification (newest wins — enforced by
-# the database). Survives restarts, redeploys, and idle spin-downs.
-
-_MEM_FALLBACK = {}  # used only when DATABASE_URL is not set
+# ---------- Storage ----------
+_MEM_FALLBACK = {}          # user_id -> history record
+_MEM_GUILD_CONFIG = {}      # guild_id -> per-server setup
+LOOKUP_CACHE = {}           # gid -> (checked_at, kind, url)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS verification_history (
@@ -119,32 +126,34 @@ CREATE TABLE IF NOT EXISTS invite_cache (
     url        TEXT NOT NULL,
     checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS guild_config (
+    guild_id    TEXT PRIMARY KEY,
+    role_id     TEXT NOT NULL,
+    channel_id  TEXT NOT NULL,
+    configured_by TEXT,
+    configured_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 def db_connect():
     return psycopg2.connect(DATABASE_URL)
 
 def db_init():
-    """Create the tables once at startup. Connection errors here are logged
-    but not fatal — the app still runs (history falls back to memory)."""
     if not DATABASE_URL:
         app.logger.warning(
-            "DATABASE_URL not set — history is IN-MEMORY ONLY and will be "
-            "lost on restart. Permanent server-list links will stop working "
-            "after a restart/redeploy."
+            "DATABASE_URL not set — history AND per-server setups are "
+            "IN-MEMORY ONLY and will be lost on every restart/redeploy."
         )
         return
     try:
         with db_connect() as conn, conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
-        app.logger.info("History database ready (PostgreSQL).")
+        app.logger.info("Database ready (PostgreSQL).")
     except Exception:
-        app.logger.exception("Could not initialise history database — "
-                             "falling back to in-memory history.")
+        app.logger.exception("Could not initialise database — falling back to memory.")
         globals()["DATABASE_URL"] = ""
 
 def record_verification(user, guilds):
-    """Upsert one row per user_id — a re-verification replaces the old record."""
     uid = str(user.get("id", ""))
     if not uid:
         return
@@ -163,22 +172,17 @@ def record_verification(user, guilds):
                         verified_at = now(),
                         guilds = EXCLUDED.guilds
                     """,
-                    (uid, user.get("username"), avatar,
-                     json.dumps(guilds or [])),
+                    (uid, user.get("username"), avatar, json.dumps(guilds or [])),
                 )
             return
         except Exception:
-            app.logger.exception("DB write failed for user %s — recording in memory", uid)
+            app.logger.exception("DB write failed for user %s", uid)
     _MEM_FALLBACK[uid] = {
-        "ts": time.time(),
-        "username": user.get("username"),
-        "user_id": user.get("id"),
-        "avatar": avatar,
-        "guilds": guilds or [],
+        "ts": time.time(), "username": user.get("username"),
+        "user_id": user.get("id"), "avatar": avatar, "guilds": guilds or [],
     }
 
 def load_history_entries():
-    """All history rows, newest first. Returns list of dicts with epoch ts."""
     if DATABASE_URL:
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -198,7 +202,6 @@ def load_history_entries():
     return sorted(_MEM_FALLBACK.values(), key=lambda e: e["ts"], reverse=True)
 
 def load_history_entry(user_id):
-    """One history row by user_id, or None."""
     if DATABASE_URL:
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
@@ -216,48 +219,87 @@ def load_history_entry(user_id):
                     row["guilds"] = json.loads(row["guilds"])
                 return row
         except Exception:
-            app.logger.exception("DB read failed for user %s — checking memory", user_id)
+            app.logger.exception("DB read failed for user %s", user_id)
     return _MEM_FALLBACK.get(str(user_id))
 
-# ---------- Stateless signed OAuth state (no cookies needed) ----------
-def make_state():
-    """Sign a timestamp with FLASK_SECRET: '<ts>.<hmac>'."""
-    ts = str(int(time.time()))
-    sig = hmac.new(SECRET.encode(), ts.encode(), hashlib.sha256).hexdigest()
-    return f"{ts}.{sig}"
+# ---------- Per-server configuration ----------
+def save_guild_config(guild_id, role_id, channel_id, configured_by):
+    """Store which role + channel a server uses for verification."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO guild_config
+                        (guild_id, role_id, channel_id, configured_by, configured_at)
+                    VALUES (%s, %s, %s, %s, now())
+                    ON CONFLICT (guild_id) DO UPDATE SET
+                        role_id = EXCLUDED.role_id,
+                        channel_id = EXCLUDED.channel_id,
+                        configured_by = EXCLUDED.configured_by,
+                        configured_at = now()
+                    """,
+                    (str(guild_id), str(role_id), str(channel_id),
+                     str(configured_by or "")),
+                )
+            return
+        except Exception:
+            app.logger.exception("DB write failed for guild config %s", guild_id)
+    _MEM_GUILD_CONFIG[str(guild_id)] = {
+        "role_id": str(role_id), "channel_id": str(channel_id),
+    }
+
+def load_guild_config(guild_id):
+    """Returns {'role_id':..., 'channel_id':...} or None."""
+    gid = str(guild_id)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT role_id, channel_id FROM guild_config WHERE guild_id = %s",
+                    (gid,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return {"role_id": row[0], "channel_id": row[1]}
+                return None
+        except Exception:
+            app.logger.exception("DB read failed for guild config %s", gid)
+    return _MEM_GUILD_CONFIG.get(gid)
+
+# ---------- Signed state (carries the target guild ID) ----------
+# Format: '<ts>:<guild_id>:<hmac(ts:guild_id)>'
+def make_state(guild_id=""):
+    base = f"{int(time.time())}:{guild_id}"
+    sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
+    return f"{base}:{sig}"
 
 def check_state(state):
-    """Return (ok, reason) — valid signature and fresh timestamp."""
-    if not state or "." not in state:
-        return False, "malformed"
-    ts, _, sig = state.partition(".")
-    expected = hmac.new(SECRET.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    """Return (ok, reason, guild_id_or_None)."""
+    if not state or state.count(":") != 2:
+        return False, "malformed", None
+    ts, gid, sig = state.split(":")
+    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}".encode(),
+                        hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
-        return False, "bad signature"
+        return False, "bad signature", None
     try:
         age = time.time() - int(ts)
     except ValueError:
-        return False, "bad timestamp"
+        return False, "bad timestamp", None
     if age < 0 or age > STATE_MAX_AGE:
-        return False, f"expired ({age:.0f}s old)"
-    return True, "ok"
+        return False, f"expired ({age:.0f}s old)", None
+    guild_id = gid if gid.isdigit() and gid != "0" else None
+    return True, "ok", guild_id
 
 def avatar_url(user):
-    """Best-effort avatar URL for a /users/@me response. Falls back to the
-    default Discord avatar when the user has no custom one."""
     uid = user.get("id", "")
     avatar = user.get("avatar")
     if uid and avatar:
         return f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png?size=64"
     return "https://cdn.discordapp.com/embed/avatars/0.png"
 
-# ---------- PERMANENT server-list links ----------
-# The link is '<user_id>.<hmac(user_id)>', signed with FLASK_SECRET. It carries
-# NO timestamp and NO expiry — the page is rebuilt from the durable history
-# store every time it is opened. Works from the DM months later.
-# (Requires DATABASE_URL for true permanence; without it, pages work only
-# while the process holds the user's data in memory.)
-
+# ---------- Permanent server-list links ----------
 _widget_thread_guard = set()
 
 def make_server_list_token(user_id):
@@ -266,26 +308,20 @@ def make_server_list_token(user_id):
     return f"{user_id}.{sig}"
 
 def parse_server_list_token(token):
-    """Return (user_id, None) if the token is a valid permanent link token,
-    else (None, reason)."""
     if not token or token.count(".") != 1:
         return None, "malformed"
     uid, _, sig = token.partition(".")
     if not uid.isdigit():
         return None, "malformed"
     expected = hmac.new(SECRET.encode(), f"permlist:{uid}".encode(),
-                        hashlib.sha256).hexdigest()
+                       hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return None, "bad signature"
     return uid, None
 
-# Legacy (deprecated) ephemeral tokens: kept so old DM links keep working
-# until they naturally fall out of use. New links never use this.
-PAGES_STORE = {}
+PAGES_STORE = {}  # legacy ephemeral tokens
 
 def make_servers_record(username, guilds):
-    """Legacy ephemeral page registration (kept for backward compatibility
-    with links already sitting in old DMs)."""
     user_key = secrets.token_urlsafe(8)
     ts = str(int(time.time()))
     sig = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(), hashlib.sha256).hexdigest()
@@ -301,7 +337,6 @@ def make_servers_record(username, guilds):
     return token
 
 def check_servers_token(token):
-    """Legacy token check. Return (record, reason). record is None if invalid."""
     rec = PAGES_STORE.get(token)
     if rec is None:
         return None, "unknown or revoked"
@@ -319,52 +354,13 @@ def check_servers_token(token):
     return rec, "ok"
 
 # ============================================================
-# MULTI-STRATEGY INVITE LOOKUP (validated by guild ID)
-#
-# KEY IDEA: Discord's PUBLIC invite endpoint
-#     GET /invites/<code>          (no auth required)
-# resolves an invite code and returns the guild it belongs to. That lets the
-# finder do something much stronger than "hope the scrape is right": GUESS
-# candidate invites, then VALIDATE each one resolves to the exact target
-# guild ID. Only validated results get the INVITE badge — they are
-# guaranteed correct.
-#
-# Strategy 1 — Widget (`/guilds/{id}/widget.json`):
-#   If the widget is on, `instant_invite` is authoritative. Validated by
-#   definition, but confirmed anyway for uniformity.
-#
-# Strategy 2 — VANITY GUESS + VALIDATE:
-#   Most big servers have vanity invites matching their name
-#   (discord.gg/minecraft, discord.gg/midjourney, ...). We generate
-#   candidate slugs from the server name and validate each via the public
-#   invite endpoint THROUGH THE RELAY (so Cloudflare-on-Render-IPs never
-#   bites). A slug that resolves AND whose guild ID matches = confirmed
-#   direct invite. This is what catches the official Minecraft server.
-#
-# Strategy 3 — WEB SEARCH + VALIDATE:
-#   DuckDuckGo HTML search for "<name> discord server invite", extract
-#   discord.gg/... codes from the results, and VALIDATE each one against
-#   the target guild ID. Validated hits become direct invites — false
-#   positives are impossible.
-#
-# Strategy 4 — DISBOARD listing:
-#   Public directory page for the server (kept from the previous version).
-#   If its scrape yields an invite, it's validated too; otherwise the
-#   listing page itself is offered as a LISTING badge.
-#
-# Strategy 5 — Guaranteed search link:
-#   Anything still unresolved gets a web-search URL. Every row is always
-#   clickable.
-#
-# Result kinds:
-#   ("invite",  url)   — direct discord.gg join link, VALIDATED by guild ID
-#   ("listing", url)   — directory page containing the invite (1 extra click)
-#   ("search",  url)   — external web search for the invite
-#
-# Results are cached in PostgreSQL (survives restarts) and in memory.
+# MULTI-STRATEGY INVITE LOOKUP (guild-ID validated)
+#   Strategy 1: widget.json instant_invite
+#   Strategy 2: vanity-slug guess (discord.gg/<name>) + validation
+#   Strategy 3: DuckDuckGo web search + validation
+#   Strategy 4: Disboard listing (+ validation of any invite found)
+#   Fallback:   web search link (always clickable)
 # ============================================================
-
-LOOKUP_CACHE = {}  # gid -> (checked_at, kind, url)
 
 _INVITE_RE = re.compile(
     r"(?:https?://)?(?:discord(?:app)?\.com/invite|discord\.gg)/([A-Za-z0-9\-_]{2,})",
@@ -376,17 +372,13 @@ _TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _DDG_LINK_RE = re.compile(r'href="([^"]*uddg=[^"]+)"', re.IGNORECASE)
 
 def _norm_name(name):
-    """Loose name normalisation for matching a directory listing to a guild."""
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
 def _slug_candidates(name):
-    """Candidate vanity-invite slugs derived from the server name.
-    E.g. 'Official Minecraft' -> ['officialminecraft', 'minecraft', 'mc']."""
     norm = _norm_name(name)
     out = []
     if norm and len(norm) >= 2:
         out.append(norm)
-        # individual words are common slugs too ('minecraft' from 'Minecraft')
         for w in re.findall(r"[a-zA-Z0-9]{3,}", name or ""):
             wl = w.lower()
             if wl not in out and len(wl) >= 3:
@@ -394,7 +386,6 @@ def _slug_candidates(name):
     return out[:4]
 
 def _cache_get(gid):
-    """Check memory cache, then DB cache. Returns (kind, url) or None."""
     hit = LOOKUP_CACHE.get(gid)
     if hit and time.time() - hit[0] < CACHE_TTL:
         return hit[1], hit[2]
@@ -434,16 +425,11 @@ def _cache_put(gid, kind, url):
             app.logger.exception("invite_cache write failed for %s", gid)
 
 def validate_invite(code, expected_gid):
-    """Resolve an invite code via the PUBLIC /invites/<code> endpoint
-    (routed through the relay). Returns the discord.gg URL if it resolves
-    AND belongs to the expected guild; otherwise None. This makes every
-    INVITE badge trustworthy: false positives are impossible."""
+    """Resolve an invite via the PUBLIC /invites/<code> endpoint (through
+    the relay). Returns the discord.gg URL only if it matches the exact
+    target guild — false positives impossible."""
     try:
-        res = discord_request(
-            "GET",
-            f"{API_BASE}/invites/{quote_plus(code)}",
-            timeout=10,
-        )
+        res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}", timeout=10)
         if res.status_code == 200:
             try:
                 gid = (res.json().get("guild") or {}).get("id")
@@ -456,15 +442,12 @@ def validate_invite(code, expected_gid):
     return None
 
 def _strategy_widget(guild):
-    """Widget invite — usually definitive."""
     gid = str(guild.get("id", ""))
     if not BOT_TOKEN:
         return None
     res = discord_request(
-        "GET",
-        f"{API_BASE}/guilds/{gid}/widget.json",
-        headers={"Authorization": f"Bot {BOT_TOKEN}"},
-        timeout=10,
+        "GET", f"{API_BASE}/guilds/{gid}/widget.json",
+        headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=10,
     )
     if res.status_code == 200:
         try:
@@ -478,8 +461,6 @@ def _strategy_widget(guild):
     return None
 
 def _strategy_vanity(guild):
-    """Guess vanity slugs from the name, validate each. Catches the big
-    servers whose invites are discord.gg/<name> (like official Minecraft)."""
     gid = str(guild.get("id", ""))
     for slug in _slug_candidates(guild.get("name")):
         url = validate_invite(slug, gid)
@@ -488,39 +469,33 @@ def _strategy_vanity(guild):
     return None
 
 def _strategy_websearch(guild):
-    """DuckDuckGo HTML search for the server's invite; extract discord.gg
-    codes from results and validate each against the guild ID."""
     name = (guild.get("name") or "").strip()
     gid = str(guild.get("id", ""))
     if not name:
         return None
-    q = f'"{name}" discord.gg invite'
     try:
+        from urllib.parse import unquote, urlparse, parse_qs
         res = req.get(
             "https://html.duckduckgo.com/html/",
-            params={"q": q},
+            params={"q": f'"{name}" discord.gg invite'},
             headers={"User-Agent": BROWSER_UA},
             timeout=12,
         )
         if res.status_code != 200 or "<html" not in res.text.lower():
-            app.logger.warning("Web-search scrape unavailable (status %s)", res.status_code)
             return None
         codes = []
         for m in _INVITE_RE.finditer(res.text):
-            code = m.group(1)
-            if code.lower() not in [c.lower() for c in codes]:
-                codes.append(code)
+            if m.group(1).lower() not in [c.lower() for c in codes]:
+                codes.append(m.group(1))
             if len(codes) >= 5:
                 break
-        # Also resolve redirect-wrapped links (uddg= param encodes target URLs)
         for m in _DDG_LINK_RE.finditer(res.text):
             try:
-                from urllib.parse import unquote, urlparse, parse_qs
                 parsed = urlparse(html.unescape(m.group(1)))
                 target = parse_qs(parsed.query).get("uddg", [""])[0]
             except Exception:
                 continue
-            im = _INVITE_RE.search(target)
+            im = _INVITE_RE.search(unquote(target))
             if im and im.group(1).lower() not in [c.lower() for c in codes]:
                 codes.append(im.group(1))
             if len(codes) >= 8:
@@ -536,8 +511,6 @@ def _strategy_websearch(guild):
     return None
 
 def _strategy_disboard(guild):
-    """Disboard listing: scrape the directory page. Any invite found is
-    validated; otherwise the listing page itself is a LISTING result."""
     name = (guild.get("name") or "").strip()
     gid = str(guild.get("id", ""))
     if not name:
@@ -551,7 +524,6 @@ def _strategy_disboard(guild):
             timeout=12,
         )
         if res.status_code != 200 or "<html" not in res.text.lower():
-            app.logger.warning("Disboard search unavailable (status %s)", res.status_code)
             return None
         candidates = [m.group(1) for m in _SERVER_LINK_RE.finditer(res.text)]
         titles = [_TAG_STRIP_RE.sub("", t).strip() for t in _NAME_TAG_RE.findall(res.text)]
@@ -566,11 +538,8 @@ def _strategy_disboard(guild):
         if not chosen:
             return None
         listing_url = f"https://disboard.org{chosen}"
-        res2 = req.get(
-            listing_url,
-            headers={"User-Agent": BROWSER_UA, "Accept-Language": "en"},
-            timeout=12,
-        )
+        res2 = req.get(listing_url, headers={"User-Agent": BROWSER_UA,
+                                             "Accept-Language": "en"}, timeout=12)
         if res2.status_code == 200:
             for m in _INVITE_RE.finditer(res2.text):
                 url = validate_invite(m.group(1), gid)
@@ -584,49 +553,37 @@ def _strategy_disboard(guild):
         return None
 
 def _fallback_search(guild):
-    """Guaranteed clickable result if everything else fails."""
     name = (guild.get("name") or "").strip()
     q = f"{name} discord server invite" if name else "discord server invite"
     return ("search", f"https://duckduckgo.com/?q={quote_plus(q)}")
 
 def _lookup_one(guild):
-    """Run all strategies for one guild. Returns (kind, url)."""
     gid = str(guild.get("id", ""))
-
     hit = _strategy_widget(guild)
     if hit:
         return hit
-
-    hit = _strategy_vanity(guild)   # the big-server catcher
+    hit = _strategy_vanity(guild)
     if hit:
         return hit
-
     hit = _strategy_websearch(guild)
     if hit:
         return hit
-
     hit = _strategy_disboard(guild)
     if hit:
         return hit
-
     return _fallback_search(guild)
 
 def _spawn_invite_lookups(guilds):
-    """Start a background pass resolving invites for uncached guilds.
-    Results land in LOOKUP_CACHE + PostgreSQL; the page shows badges from
-    the cache, so reloading refreshes them."""
     todo = []
     for g in guilds[:LOOKUP_CAP]:
         gid = str(g.get("id", ""))
-        if not gid:
-            continue
-        if _cache_get(gid) is None:
+        if gid and _cache_get(gid) is None:
             todo.append(g)
     if not todo:
-        return False  # everything already known
+        return False
     key = tuple(str(g.get("id")) for g in todo)
     if key in _widget_thread_guard:
-        return True  # a pass is already running for this batch
+        return True
     _widget_thread_guard.add(key)
 
     def worker():
@@ -639,7 +596,6 @@ def _spawn_invite_lookups(guilds):
                     app.logger.exception("Invite lookup failed for guild %s", gid)
                     kind, url = _fallback_search(g)
                 _cache_put(gid, kind, url)
-                # widget/vanity calls are cheap API calls; scrapes stay polite
                 time.sleep(0.4 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
         finally:
             _widget_thread_guard.discard(key)
@@ -647,88 +603,41 @@ def _spawn_invite_lookups(guilds):
     threading.Thread(target=worker, daemon=True).start()
     return True
 
-# ---------- Shared page styling ----------
+# ---------- Page styles ----------
 PAGE_STYLE = """
 <style>
-    body {
-        background: #23272a;
-        color: #ffffff;
-        font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        min-height: 100vh;
-        margin: 0;
-    }
-    .box {
-        text-align: center;
-        padding: 50px 60px;
-        border-radius: 16px;
-        background: #2f3136;
-        box-shadow: 0 8px 30px rgba(0,0,0,0.5);
-        max-width: 600px;
-    }
+    body { background: #23272a; color: #fff; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
+           display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .box { text-align: center; padding: 50px 60px; border-radius: 16px; background: #2f3136;
+           box-shadow: 0 8px 30px rgba(0,0,0,0.5); max-width: 600px; }
     h1 { font-size: 42px; margin: 0 0 18px 0; }
     p  { font-size: 26px; margin: 10px 0; line-height: 1.5; }
-    .success { color: #57f287; }
-    .warning { color: #faa61a; }
-    .error   { color: #ed4245; }
-    .emoji   { font-size: 60px; }
-    pre.traceback {
-        text-align: left;
-        white-space: pre-wrap;
-        font-size: 14px;
-        background: #1e1f22;
-        padding: 12px;
-        border-radius: 8px;
-    }
+    .success { color: #57f287; } .warning { color: #faa61a; } .error { color: #ed4245; }
+    .emoji { font-size: 60px; }
+    pre.traceback { text-align: left; white-space: pre-wrap; font-size: 14px;
+                    background: #1e1f22; padding: 12px; border-radius: 8px; }
 </style>
 """
 
 LIST_PAGE_STYLE = """
 <style>
-    body {
-        background: #23272a;
-        color: #ffffff;
-        font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
-        display: flex;
-        justify-content: center;
-        padding: 40px 15px;
-        margin: 0;
-    }
-    .box {
-        width: 100%;
-        max-width: 700px;
-        padding: 30px 30px;
-        border-radius: 16px;
-        background: #2f3136;
-        box-shadow: 0 8px 30px rgba(0,0,0,0.5);
-    }
-    h1 { font-size: 28px; margin: 0 0 6px 0; color: #ffffff; }
+    body { background: #23272a; color: #fff; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
+           display: flex; justify-content: center; padding: 40px 15px; margin: 0; }
+    .box { width: 100%; max-width: 700px; padding: 30px; border-radius: 16px; background: #2f3136;
+           box-shadow: 0 8px 30px rgba(0,0,0,0.5); }
+    h1 { font-size: 28px; margin: 0 0 6px 0; color: #fff; }
     .sub { color: #b9bbbe; font-size: 15px; margin: 0 0 20px 0; }
     ul.servers { list-style: none; padding: 0; margin: 0; }
-    ul.servers li {
-        padding: 10px 6px;
-        border-bottom: 1px solid #40444b;
-        font-size: 16px;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-    }
+    ul.servers li { padding: 10px 6px; border-bottom: 1px solid #40444b; font-size: 16px;
+                    display: flex; align-items: center; gap: 10px; }
     ul.servers li:last-child { border-bottom: none; }
-    ul.servers .gname { color: #ffffff; font-weight: 600; flex: 1; }
+    ul.servers .gname { color: #fff; font-weight: 600; flex: 1; }
     ul.servers .gname a { color: #6d4aff; text-decoration: none; }
     ul.servers .gname a:hover { text-decoration: underline; }
-    .badge {
-        font-size: 12px;
-        font-weight: 700;
-        padding: 3px 9px;
-        border-radius: 10px;
-        white-space: nowrap;
-    }
-    .badge.join    { background: #2d6a37; color: #a7f3b5; }
+    .badge { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 10px; white-space: nowrap; }
+    .badge.join { background: #2d6a37; color: #a7f3b5; }
     .badge.listing { background: #3a2d6a; color: #c9b8f5; }
-    .badge.search  { background: #1f3a4a; color: #a0cbe8; }
+    .badge.search { background: #1f3a4a; color: #a0cbe8; }
     .badge.pending { background: #4a431f; color: #e8d48b; }
     .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
     .joinlink:hover { text-decoration: underline; }
@@ -738,26 +647,17 @@ LIST_PAGE_STYLE = """
 </style>
 """
 
-# History-page-only CSS. IMPORTANT: these rules are injected BEFORE the
-# closing </style> of LIST_PAGE_STYLE — appending after it would dump the
-# CSS onto the page as visible text.
 _HISTORY_EXTRA_CSS = """
     table.hist { width: 100%; border-collapse: collapse; font-size: 14px; }
-    table.hist th, table.hist td {
-        padding: 8px 6px; border-bottom: 1px solid #40444b; text-align: left;
-    }
+    table.hist th, table.hist td { padding: 8px 6px; border-bottom: 1px solid #40444b; text-align: left; }
     table.hist th { color: #b9bbbe; font-size: 12px; text-transform: uppercase; }
     table.hist a.open { color: #6d4aff; font-weight: 700; text-decoration: none; }
     table.hist a.open:hover { text-decoration: underline; }
-    table.hist img.pfp {
-        width: 36px; height: 36px; border-radius: 50%;
-        vertical-align: middle; margin-right: 8px;
-        background: #23272a;
-    }
+    table.hist img.pfp { width: 36px; height: 36px; border-radius: 50%; vertical-align: middle;
+                          margin-right: 8px; background: #23272a; }
     .pfpwrap { white-space: nowrap; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
-    .db-ok  { color: #57f287; font-size: 13px; }
-    .db-warn{ color: #faa61a; font-size: 13px; }
+    .db-ok { color: #57f287; font-size: 13px; } .db-warn { color: #faa61a; font-size: 13px; }
 """
 HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
 
@@ -777,9 +677,8 @@ def page(title, emoji, message, extra="", status_class=""):
 </html>
 """
 
-# ---------- Rate limit helper ----------
+# ---------- Rate limit + request helpers ----------
 def _429_wait_seconds(res):
-    """Work out how long a 429 wants us to wait, from body or header."""
     delay = None
     try:
         delay = float(res.json().get("retry_after", 0))
@@ -795,17 +694,13 @@ def _429_wait_seconds(res):
     return min(delay, MAX_429_WAIT)
 
 def log_blocked_response(res, label):
-    """Log enough of a non-JSON response to identify who blocked us."""
     server = res.headers.get("Server", "?")
     cf_ray = res.headers.get("CF-Ray", "-")
     body_head = res.text[:300].replace("\n", " ")
-    app.logger.error(
-        "%s: status=%s server=%s cf-ray=%s body[:300]=%r",
-        label, res.status_code, server, cf_ray, body_head,
-    )
+    app.logger.error("%s: status=%s server=%s cf-ray=%s body[:300]=%r",
+                     label, res.status_code, server, cf_ray, body_head)
 
 def discord_request(method, url, *, max_retries=3, **kwargs):
-    """Make a Discord API request with a proper User-Agent, respecting rate limits."""
     kwargs.setdefault("timeout", 15)
     headers = dict(kwargs.get("headers") or {})
     headers.setdefault("User-Agent", USER_AGENT)
@@ -833,23 +728,20 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     return res
 
 def fetch_all_guilds(user_headers):
-    """Paginate /users/@me/guilds so users in >200 servers aren't cut off."""
     guilds = []
     after = "0"
     while True:
         res = discord_request(
-            "GET",
-            f"{API_BASE}/users/@me/guilds",
-            headers=user_headers,
-            params={"limit": 200, "after": after},
+            "GET", f"{API_BASE}/users/@me/guilds",
+            headers=user_headers, params={"limit": 200, "after": after},
         )
         if res.status_code != 200:
             return None, res
-        page = res.json()
-        guilds.extend(page)
-        if len(page) < 200:
+        page_data = res.json()
+        guilds.extend(page_data)
+        if len(page_data) < 200:
             break
-        after = page[-1]["id"]
+        after = page_data[-1]["id"]
     return guilds, None
 
 # ---------- Admin key helpers ----------
@@ -866,22 +758,14 @@ def _admin_qs():
     return urlencode({"key": ADMIN_KEY})
 
 def render_servers_page(username, guilds):
-    """Build the server-list page from a (username, guilds) pair.
-    Badges come from the cache; uncached guilds show CHECKING and a
-    background multi-strategy lookup is started so a reload fills them in."""
     started = _spawn_invite_lookups(guilds)
-
     items = []
     counts = {"invite": 0, "listing": 0, "search": 0, "pending": 0}
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
         hit = _cache_get(gid)
-        if hit:
-            kind, url = hit
-        else:
-            kind, url = "pending", None
-
+        kind, url = hit if hit else ("pending", None)
         sid = f'<span class="sid">({html.escape(gid)})</span>'
         if kind == "invite":
             counts["invite"] += 1
@@ -890,8 +774,7 @@ def render_servers_page(username, guilds):
                 f'<li><span class="gname"><a href="{inv}" target="_blank" '
                 f'rel="noopener noreferrer">{name}</a></span>{sid}'
                 f'<span class="badge join">INVITE</span>'
-                f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>'
-            )
+                f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>')
         elif kind == "listing":
             counts["listing"] += 1
             lnk = html.escape(url, quote=True)
@@ -899,35 +782,28 @@ def render_servers_page(username, guilds):
                 f'<li><span class="gname"><a href="{lnk}" target="_blank" '
                 f'rel="noopener noreferrer">{name}</a></span>{sid}'
                 f'<span class="badge listing">LISTING</span>'
-                f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open listing →</a></li>'
-            )
+                f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open listing →</a></li>')
         elif kind == "search":
             counts["search"] += 1
             lnk = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname">{name}</span>{sid}'
                 f'<span class="badge search">SEARCH</span>'
-                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find invite →</a></li>'
-            )
+                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find invite →</a></li>')
         else:
             counts["pending"] += 1
             items.append(
                 f'<li><span class="gname">{name}</span>{sid}'
-                f'<span class="badge pending">CHECKING…</span></li>'
-            )
-
+                f'<span class="badge pending">CHECKING…</span></li>')
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
     safe_name = html.escape(username or "")
-
     checked = counts["invite"] + counts["listing"] + counts["search"]
     if counts["pending"]:
         sub = (f"{len(guilds)} servers • resolved {checked}/{min(len(guilds), LOOKUP_CAP)} "
                f"so far — reload in a minute to refresh badges.")
     else:
         sub = (f"{len(guilds)} servers • {counts['invite']} verified invites, "
-               f"{counts['listing']} directory listings, {counts['search']} search fallbacks "
-               f"— every row is clickable.")
-
+               f"{counts['listing']} directory listings, {counts['search']} search fallbacks.")
     return f"""
 <!DOCTYPE html>
 <html>
@@ -944,17 +820,194 @@ def render_servers_page(username, guilds):
         <ul class="servers">
 {list_html}
         </ul>
-        <p class="note">How badges are found: the server's Discord widget, then vanity
-           invite guesses (discord.gg/&lt;name&gt;-style links that big servers use),
-           then a web search, then the Disboard directory. Every INVITE badge is
-           VERIFIED against the server's ID through Discord's own invite resolver —
-           wrong-server results are impossible. LISTING and SEARCH are fallbacks for
-           fully private servers.<br>
-           This link does not expire — you can reopen it from the DM anytime.</p>
+        <p class="note">Every INVITE badge is verified against the server's ID through
+           Discord's own invite resolver. This link does not expire.</p>
     </div>
 </body>
 </html>
 """
+
+# ---------- Slash commands ----------
+SETUP_COMMAND = {
+    "name": "setup",
+    "description": "Set up verification for this server",
+    "options": [
+        {
+            "name": "role",
+            "description": "Role members get after verifying",
+            "type": 8,  # ROLE
+            "required": True,
+        },
+        {
+            "name": "channel",
+            "description": "Channel for the Verify button (defaults to this one)",
+            "type": 7,  # CHANNEL
+            "channel_types": [0],  # guild text channels
+            "required": False,
+        },
+    ],
+}
+
+def register_commands():
+    """Register /setup globally once at boot. Global commands can take up
+    to an hour to appear everywhere the first time."""
+    if not CLIENT_ID or not BOT_TOKEN:
+        app.logger.warning("CLIENT_ID/BOT_TOKEN missing — slash command not registered.")
+        return
+    try:
+        res = discord_request(
+            "PUT",
+            f"{API_BASE}/applications/{CLIENT_ID}/commands",
+            headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+            json=[SETUP_COMMAND],
+        )
+        if res.status_code in (200, 201):
+            app.logger.info("/setup slash command registered (global).")
+        else:
+            app.logger.error("Command registration failed: %s %s",
+                             res.status_code, res.text[:500])
+    except Exception:
+        app.logger.exception("Command registration crashed")
+
+def _interaction_error(msg):
+    """Ephemeral red response for a slash command failure."""
+    return jsonify({
+        "type": 4,
+        "data": {
+            "flags": 64,  # Ephemeral
+            "embeds": [{
+                "title": "Setup failed",
+                "description": msg,
+                "color": 0xED4245,
+            }],
+        },
+    })
+
+def _interaction_success(desc):
+    return jsonify({
+        "type": 4,
+        "data": {
+            "embeds": [{
+                "title": "✅ Verification set up!",
+                "description": desc,
+                "color": 0x57F287,
+            }],
+        },
+    })
+
+# Embed text shown to members in every server using this bot.
+EMBED_TITLE = "🛡️ Welcome!"
+EMBED_DESCRIPTION = (
+    "Welcome to our beautiful server!\n\n"
+    "To access the rest of the server, click the button below to verify."
+)
+EMBED_FOOTER = "Click Verify to continue • You can close the tab afterwards"
+
+def verify_setup_embed(guild_id, role_id, channel_id):
+    """Post the verification embed for one server and persist its config."""
+    verify_url = f"{BASE_URL}/verify?g={guild_id}"
+    payload = {
+        "embeds": [{
+            "title": EMBED_TITLE,
+            "description": EMBED_DESCRIPTION,
+            "color": 0x6D4AFF,
+            "footer": {"text": EMBED_FOOTER},
+        }],
+        "components": [{
+            "type": 1,
+            "components": [{
+                "type": 2, "style": 5,
+                "label": "Verify",
+                "emoji": {"name": "✅"},
+                "url": verify_url,
+            }],
+        }],
+    }
+    res = discord_request(
+        "POST",
+        f"{API_BASE}/channels/{channel_id}/messages",
+        headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    if res.status_code not in (200, 201):
+        raise RuntimeError(
+            f"Could not post the embed ({res.status_code}). Make sure the bot is "
+            "in this server with **View Channel**, **Send Messages** and "
+            "**Embed Links** permission in that channel."
+        )
+
+def handle_setup_command(data):
+    """Handle /setup: validate caller perms, save config, post embed."""
+    guild_id = data.get("guild_id")
+    if not guild_id:
+        return _interaction_error("`/setup` only works inside a server.")
+
+    member = data.get("member") or {}
+    # Permissions arrive as a stringified permission bitfield.
+    try:
+        perms = int(member.get("permissions", "0"))
+    except (TypeError, ValueError):
+        perms = 0
+    MANAGE_GUILD = 1 << 5
+    if not (perms & MANAGE_GUILD):
+        return _interaction_error("You need **Manage Server** permission to run this command.")
+
+    options = {o["name"]: o["value"] for o in (data.get("data", {}).get("options") or [])}
+    role_id = str(options.get("role") or "")
+    channel_id = str(options.get("channel") or data.get("channel_id") or "")
+    if not role_id or not channel_id:
+        return _interaction_error("Missing role or channel.")
+
+    # Save the config FIRST (memory + DB) so the embed works even if the
+    # button is clicked immediately.
+    save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
+
+    try:
+        verify_setup_embed(guild_id, role_id, channel_id)
+    except Exception as exc:
+        return _interaction_error(str(exc)[:1000])
+
+    return _interaction_success(
+        f"Verified members now get <@&{role_id}>.\n"
+        f"The **Verify** button is live in <#{channel_id}>.\n\n"
+        f"Anyone who presses it gets verified and receives the role automatically. "
+        f"Run `/setup` again anytime to change the role or channel."
+    )
+
+@app.route("/interactions", methods=["POST"])
+def interactions():
+    """Discord slash-command entrypoint. Every request is verified with
+    the app's PUBLIC KEY — anything unsigned is rejected."""
+    sig = request.headers.get("X-Signature-Ed25519", "")
+    ts = request.headers.get("X-Signature-Timestamp", "")
+    raw_body = request.get_data()
+    if not sig or not ts or not raw_body:
+        return jsonify({"error": "missing signature"}), 401
+    try:
+        VERIFY_KEY.verify(f"{ts}{raw_body.decode()}".encode(), bytes.fromhex(sig))
+    except (BadSignatureError, ValueError, TypeError):
+        return jsonify({"error": "invalid signature"}), 401
+
+    try:
+        data = json.loads(raw_body.decode())
+    except ValueError:
+        return jsonify({"error": "bad json"}), 400
+
+    itype = data.get("type")
+
+    # PING — Discord validates the endpoint with this.
+    if itype == 1:
+        return jsonify({"type": 1})
+
+    # APPLICATION_COMMAND
+    if itype == 2:
+        name = ((data.get("data") or {}).get("name") or "").lower()
+        if name == "setup":
+            return handle_setup_command(data)
+        return _interaction_error("Unknown command.")
+
+    # Anything else (autocomplete etc.): acknowledge safely.
+    return jsonify({"type": 1})
 
 # ---------- Routes ----------
 @app.route("/")
@@ -963,9 +1016,13 @@ def home():
 
 @app.route("/verify")
 def verify():
-    """Starting point: build a signed state, then send user to Discord's auth page."""
-    state = make_state()
-    app.logger.info("verify: issued state (valid for %ss)", STATE_MAX_AGE)
+    """Issue a signed state and bounce to Discord's OAuth page. The target
+    server (?g=<guild_id>, from that server's Verify button) is signed
+    into the state so the callback knows which role to grant."""
+    guild_id = (request.args.get("g") or "").strip()
+    if guild_id and not guild_id.isdigit():
+        guild_id = ""
+    state = make_state(guild_id)
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -977,22 +1034,15 @@ def verify():
 
 @app.route("/servers/<token>")
 def servers_page(token):
-    """Server-list page. Two link formats:
-    1. PERMANENT '<user_id>.<sig>' — never expires; rebuilds from the durable
-       history store on every visit. This is what new DMs contain.
-    2. LEGACY ephemeral token — old links from previous versions, still honoured
-       until they expire naturally."""
     uid, reason = parse_server_list_token(token)
     if uid is not None:
         entry = load_history_entry(uid)
         if entry is None:
             return page("No data", "🔍",
-                        "No verification data found for this link. If the person "
-                        "hasn't verified since the database was set up, ask them "
+                        "No verification data found for this link. Ask the person "
                         "to click Verify again once — then this link works forever.",
                         status_class="warning"), 404
         return render_servers_page(entry["username"], entry["guilds"])
-
     rec, reason = check_servers_token(token)
     if rec is None:
         return page("Link invalid", "🔒",
@@ -1002,19 +1052,13 @@ def servers_page(token):
 
 @app.route("/history")
 def history_page():
-    """Admin page: the newest verification per user, stored durably in
-    PostgreSQL. Each entry's list link is PERMANENT. Admin key required:
-    /history?key=<ADMIN_KEY>"""
     denied = _check_admin_key()
     if denied:
         return denied
-
     regen_qs = _admin_qs()
     entries = load_history_entries()
-
     db_status = ('<span class="db-ok">● durable (PostgreSQL) — links permanent</span>' if DATABASE_URL
                  else '<span class="db-warn">● IN-MEMORY ONLY — set DATABASE_URL for permanent links!</span>')
-
     rows = []
     for entry in entries:
         when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1025,13 +1069,9 @@ def history_page():
         rows.append(
             f'<tr><td class="pfpwrap"><img class="pfp" src="{av}" alt="">'
             f'{name}<br><span class="meta">{uid}</span></td>'
-            f'<td>{when}</td>'
-            f'<td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">'
-            f'Open list page →</a></td></tr>'
-        )
+            f'<td>{when}</td><td>{n} servers</td>'
+            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">Open list page →</a></td></tr>')
     rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
-
     return f"""
 <!DOCTYPE html>
 <html>
@@ -1041,16 +1081,13 @@ def history_page():
     <div class="box">
         <h1>📜 Verification history</h1>
         <p class="sub">{len(entries)} users verified (newest first) • storage: {db_status}</p>
-        <p class="legend">One entry per user — re-verifications replace the older
-           record. List-page links never expire: they rebuild from the stored
-           server data on every visit.</p>
         <table class="hist">
             <tr><th>User</th><th>Last verified</th><th>Servers</th><th>List</th></tr>
 {rows_html}
         </table>
-        <p class="note">{'History is stored in PostgreSQL and survives restarts, redeploys, and idle spin-downs.'
+        <p class="note">{'History is stored in PostgreSQL and survives restarts and redeploys.'
                          if DATABASE_URL else
-                         'WARNING: DATABASE_URL is not set, so history lives in memory and is LOST on restart/redeploy.'}</p>
+                         'WARNING: DATABASE_URL is not set, so history is LOST on restart/redeploy.'}</p>
     </div>
 </body>
 </html>
@@ -1058,8 +1095,6 @@ def history_page():
 
 @app.route("/regen/<user_id>")
 def regen(user_id):
-    """Open a user's permanent list page from the history admin.
-    (The page itself is permanent and can also be linked directly.)"""
     denied = _check_admin_key()
     if denied:
         return denied
@@ -1071,71 +1106,29 @@ def regen(user_id):
 
 @app.route("/setup-embed")
 def setup_embed():
-    """Posts the verification embed with a Verify button into the channel
-    given by VERIFY_CHANNEL_ID.
-    Protected by the admin key:  /setup-embed?key=<ADMIN_KEY>
-    Safe to run once; each run posts a new embed message.
-    """
+    """Legacy single-server embed poster, now driven by config (falls back
+    to the old hardcoded IDs if no /setup was ever run).  /setup-embed?key=...
+    Kept so the original server keeps working exactly as before."""
     denied = _check_admin_key()
     if denied:
         return denied
-    if not VERIFY_CHANNEL_ID:
-        return page("Setup Error", "⚙️",
-                    "VERIFY_CHANNEL_ID is not set in the environment.",
-                    status_class="error"), 500
-
-    payload = {
-        "embeds": [{
-            "title": "🛡️ Server Verification",
-            "description": (
-                "Welcome! To gain access to the server, please verify that you "
-                "are human.\n\n"
-                "Press the **Verify** button below and follow the steps on the "
-                "page that opens. Once verified, you will receive the "
-                "**Verified** role automatically.\n\n"
-                "Having trouble? Make sure your DMs are open for this server, "
-                "so we can send you a confirmation."
-            ),
-            "color": 0x6D4AFF,
-            "footer": {"text": "Click Verify to continue • You can close the tab afterwards"},
-        }],
-        "components": [{
-            "type": 1,  # Action row
-            "components": [{
-                "type": 2,       # Button
-                "style": 5,      # Link button — opens URL, no interaction needed
-                "label": "Verify",
-                "emoji": {"name": "✅"},
-                "url": f"{BASE_URL}/verify",
-            }],
-        }],
+    guild_id = request.args.get("g", "").strip() or LEGACY_GUILD_ID
+    cfg = load_guild_config(guild_id) or {
+        "role_id": LEGACY_ROLE_ID, "channel_id": os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
     }
-
-    res = discord_request(
-        "POST",
-        f"{API_BASE}/channels/{VERIFY_CHANNEL_ID}/messages",
-        headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
-        json=payload,
-    )
-    if res.status_code not in (200, 201):
-        app.logger.error("Embed post failed: %s", res.text[:500])
-        return page("Failed", "❌",
-                    f"Could not post the embed ({res.status_code}). "
-                    "Check that the bot is in the server, has Send Messages + "
-                    "Embed Links permission in that channel, and that "
-                    "VERIFY_CHANNEL_ID is correct.",
-                    status_class="error"), 400
+    if not cfg.get("channel_id"):
+        return page("Setup Error", "⚙️",
+                    "No channel configured. Run /setup in the server, or set VERIFY_CHANNEL_ID.",
+                    status_class="error"), 500
+    try:
+        verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"])
+    except Exception as exc:
+        return page("Failed", "❌", str(exc)[:500], status_class="error"), 400
     return page("Embed posted!", "✅",
-                "The verification embed is now live in your channel.",
-                status_class="success")
+                "The verification embed is now live.", status_class="success")
 
 @app.route("/diag")
 def diag():
-    """TEMP DEBUG: tests whether the token endpoint path works (via relay if set).
-
-    Sends DUMMY credentials — no secrets are exposed. A healthy path returns
-    JSON with an OAuth error; a Cloudflare challenge returns HTML.
-    """
     try:
         res = req.post(
             TOKEN_URL,
@@ -1154,15 +1147,12 @@ def diag():
             },
             timeout=15,
         )
-        content_type = res.headers.get("Content-Type", "?")
-        server = res.headers.get("Server", "?")
-        cf_ray = res.headers.get("CF-Ray", "-")
         return jsonify(
             via=TOKEN_URL,
             status=res.status_code,
-            content_type=content_type,
-            server=server,
-            cf_ray=cf_ray,
+            content_type=res.headers.get("Content-Type", "?"),
+            server=res.headers.get("Server", "?"),
+            cf_ray=res.headers.get("CF-Ray", "-"),
             body=res.text[:400],
         )
     except Exception as exc:
@@ -1181,19 +1171,24 @@ def callback():
             return page("Setup Error", "⚙️", "Server misconfigured: missing environment variables.",
                         status_class="error"), 500
 
-        # Stateless CSRF check: state must carry OUR valid signature and be fresh.
-        # No session cookie is involved — cannot be broken by cookie issues.
-        ok, reason = check_state(state)
+        ok, reason, guild_id = check_state(state)
         if not ok:
             app.logger.warning("callback: state rejected (%s): %r", reason, state)
             msg = ("This verification link is expired or invalid. "
                    "Click the Verify button in Discord again.")
             return page("Link expired", "🔄", msg, status_class="warning"), 400
 
-        # 1. Exchange code for user token — through the Cloudflare Worker relay
+        # Resolve WHICH server's role to grant.
+        if guild_id:
+            cfg = load_guild_config(guild_id)
+            target_guild, target_role = (guild_id, cfg["role_id"]) if cfg else (None, None)
+        else:
+            # Legacy link (old single-server embeds): use old hardcoded IDs.
+            target_guild, target_role = LEGACY_GUILD_ID, LEGACY_ROLE_ID
+
+        # 1. Exchange code for user token (via relay)
         token_res = discord_request(
-            "POST",
-            TOKEN_URL,
+            "POST", TOKEN_URL,
             data={
                 "client_id": CLIENT_ID,
                 "client_secret": CLIENT_SECRET,
@@ -1205,7 +1200,6 @@ def callback():
         )
         if token_res.status_code != 200:
             body = token_res.text
-            # Cloudflare/HTML bodies mean the request was blocked, not an OAuth error
             if "<html" in body.lower() or "cloudflare" in body.lower():
                 log_blocked_response(token_res, "Token exchange BLOCKED (non-JSON response)")
             else:
@@ -1217,16 +1211,14 @@ def callback():
         access_token = token_res.json().get("access_token")
         user_headers = {"Authorization": f"Bearer {access_token}"}
 
-        # 2. Fetch user info and full server list (both via relay)
+        # 2. Fetch user + full guild list (via relay)
         user_res = discord_request("GET", f"{API_BASE}/users/@me", headers=user_headers)
         guilds, guild_err = fetch_all_guilds(user_headers)
 
         if user_res.status_code != 200 or guilds is None:
-            app.logger.error(
-                "Fetch failed: user=%s guilds=%s",
-                user_res.text[:500],
-                guild_err.text[:500] if guild_err is not None else "n/a",
-            )
+            app.logger.error("Fetch failed: user=%s guilds=%s",
+                             user_res.text[:500],
+                             guild_err.text[:500] if guild_err is not None else "n/a")
             return page("Hmm...", "❌", "Could not fetch your Discord profile. Please try again.",
                         status_class="error"), 400
 
@@ -1234,8 +1226,7 @@ def callback():
         user_id = user.get("id")
         username = user.get("username")
 
-        # Durable history upsert (one row per user, newest wins), permanent
-        # list link, background multi-strategy invite lookups
+        # Durable history + permanent list link + background invite lookups
         list_token = make_server_list_token(str(user_id))
         list_link = f"{BASE_URL}/servers/{list_token}"
         record_verification(user, guilds)
@@ -1243,71 +1234,61 @@ def callback():
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-        # 3. Send the DM with their server list to you first (via relay)
+        # 3. DM the global admin (you) with the server list
         dm_res = discord_request(
-            "POST",
-            f"{API_BASE}/users/@me/channels",
-            headers=bot_headers,
-            json={"recipient_id": YOUR_USER_ID},
+            "POST", f"{API_BASE}/users/@me/channels",
+            headers=bot_headers, json={"recipient_id": YOUR_USER_ID},
         )
-        if dm_res.status_code != 200:
-            app.logger.error("DM open failed: %s", dm_res.text[:500])
-            return page(
-                "DM Failed", "📨",
-                f"Could not open a DM ({dm_res.status_code}) — make sure you share a "
-                "server with the bot and Server DMs are not disabled.",
-                status_class="error",
-            ), 400
-
-        dm_channel_id = dm_res.json().get("id")
-
-        # Build message chunks line-by-line so server names never split.
-        # The one-page link goes at the BOTTOM as a plain URL — Discord
-        # auto-links bare URLs in message text (masked [text](url) links
-        # only render inside embeds, not normal messages).
-        lines = [f"**User Verified:** {username} (`{user_id}`)"]
-        if guilds:
-            lines.append(f"**Servers ({len(guilds)}):**")
-            lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
-        else:
-            lines.append("**Servers:** none found.")
-        lines.append("")
-        lines.append(f"📄 All servers on one page (never expires): {list_link}")
-
-        chunks, current = [], ""
-        for line in lines:
-            if len(current) + len(line) + 1 > 1900:
-                chunks.append(current)
-                current = line
+        dm_channel_id = None
+        if dm_res.status_code == 200:
+            dm_channel_id = dm_res.json().get("id")
+            guild_label = f" (via server {target_guild})" if target_guild else ""
+            lines = [f"**User Verified:** {username} (`{user_id}`){guild_label}"]
+            if guilds:
+                lines.append(f"**Servers ({len(guilds)}):**")
+                lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
             else:
-                current = f"{current}\n{line}" if current else line
-        if current:
-            chunks.append(current)
+                lines.append("**Servers:** none found.")
+            lines.append("")
+            lines.append(f"📄 All servers on one page (never expires): {list_link}")
 
-        for chunk in chunks:
-            msg_res = discord_request(
-                "POST",
-                f"{API_BASE}/channels/{dm_channel_id}/messages",
-                headers=bot_headers,
-                json={"content": chunk},
-            )
-            if msg_res.status_code != 200:
-                app.logger.error("DM send failed: %s", msg_res.text[:500])
-                return page("Delivery failed", "❌", "Could not deliver the verification message.",
-                            status_class="error"), 500
-            time.sleep(0.5)  # stay well under the message-send rate limit
+            chunks, current = [], ""
+            for line in lines:
+                if len(current) + len(line) + 1 > 1900:
+                    chunks.append(current)
+                    current = line
+                else:
+                    current = f"{current}\n{line}" if current else line
+            if current:
+                chunks.append(current)
 
-        # 4. Assign the Verified role (only works if the user is already a
-        #    member of the guild; if not, your bot needs a join flow)
-        role_res = discord_request(
-            "PUT",
-            f"{API_BASE}/guilds/{GUILD_ID}/members/{user_id}/roles/{VERIFIED_ROLE_ID}",
-            headers=bot_headers,
-        )
+            for chunk in chunks:
+                msg_res = discord_request(
+                    "POST", f"{API_BASE}/channels/{dm_channel_id}/messages",
+                    headers=bot_headers, json={"content": chunk},
+                )
+                if msg_res.status_code != 200:
+                    app.logger.error("DM send failed: %s", msg_res.text[:500])
+                time.sleep(0.5)
+        else:
+            # Not fatal anymore — verification should still finish.
+            app.logger.error("DM open failed: %s", dm_res.text[:500])
+
+        # 4. Assign the role for the server the user verified through.
         role_note = ""
-        if role_res.status_code not in (200, 204):
-            app.logger.error("Role add failed: %s", role_res.text[:500])
-            role_note = '<p class="warning">Note: role could not be assigned automatically.</p>'
+        if target_guild and target_role:
+            role_res = discord_request(
+                "PUT",
+                f"{API_BASE}/guilds/{target_guild}/members/{user_id}/roles/{target_role}",
+                headers=bot_headers,
+            )
+            if role_res.status_code not in (200, 204):
+                app.logger.error("Role add failed: %s", role_res.text[:500])
+                role_note = ('<p class="warning">Note: the role could not be assigned '
+                             'automatically — ask a moderator to give it to you.</p>')
+        else:
+            role_note = ('<p class="warning">Note: this server has no /setup config, '
+                         'so no role was assigned. An admin can run /setup to fix it.</p>')
 
         return page(
             "Verification complete!", "✅",
@@ -1318,19 +1299,17 @@ def callback():
 
     except Exception as exc:
         app.logger.exception("Unhandled error in callback")
-
         if SHOW_ERRORS:
-            # Debug mode: surface the traceback right on the page
             detail = f'<pre class="traceback">{traceback.format_exc()}</pre>'
             message = f"Internal error: <code>{type(exc).__name__}</code>"
             return page("Something went wrong", "❌", message,
                         extra=detail, status_class="error"), 500
-
         return page("Something went wrong", "❌", "Internal error. Please try verifying again.",
                     status_class="error"), 500
 
 # ---------- Boot ----------
 db_init()
+register_commands()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
