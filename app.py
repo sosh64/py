@@ -99,6 +99,7 @@ LOOKUP_CAP = 150
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
 COMMAND_POLL_SECONDS = 180   # how often to look for newly-joined servers
+ERR_NOTIFY_COOLDOWN = 900    # same error context DMs at most every 15 min
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -351,6 +352,138 @@ def check_servers_token(token):
     return rec, "ok"
 
 # ============================================================
+# RATE LIMIT + REQUEST HELPERS (must come BEFORE their users)
+# ============================================================
+
+def _429_wait_seconds(res):
+    delay = None
+    try:
+        delay = float(res.json().get("retry_after", 0))
+    except (ValueError, AttributeError):
+        pass
+    if not delay or delay <= 0:
+        try:
+            delay = float(res.headers.get("Retry-After", 0))
+        except (TypeError, ValueError):
+            delay = 0
+    if not delay or delay <= 0:
+        delay = 2.0
+    return min(delay, MAX_429_WAIT)
+
+def log_blocked_response(res, label):
+    server = res.headers.get("Server", "?")
+    cf_ray = res.headers.get("CF-Ray", "-")
+    body_head = res.text[:300].replace("\n", " ")
+    app.logger.error("%s: status=%s server=%s cf-ray=%s body[:300]=%r",
+                     label, res.status_code, server, cf_ray, body_head)
+
+def discord_request(method, url, *, max_retries=3, **kwargs):
+    kwargs.setdefault("timeout", 15)
+    headers = dict(kwargs.get("headers") or {})
+    headers.setdefault("User-Agent", USER_AGENT)
+    headers.setdefault("Accept", "application/json")
+    if TOKEN_RELAY_URL and "discord.com" in url:
+        headers.setdefault("X-Relay-Secret", RELAY_SECRET)
+    kwargs["headers"] = headers
+    for attempt in range(max_retries + 1):
+        try:
+            res = req.request(method, url, **kwargs)
+        except requests.RequestException:
+            if attempt == max_retries:
+                raise
+            time.sleep(1.5)
+            continue
+        if res.status_code == 429:
+            if attempt == max_retries:
+                log_blocked_response(res, "Still rate-limited (429)")
+                return res
+            delay = _429_wait_seconds(res)
+            app.logger.warning("429 on %s %s — waiting %.1fs", method, url, delay)
+            time.sleep(delay)
+            continue
+        return res
+    return res
+
+def fetch_all_guilds(user_headers):
+    guilds = []
+    after = "0"
+    while True:
+        res = discord_request(
+            "GET", f"{API_BASE}/users/@me/guilds",
+            headers=user_headers, params={"limit": 200, "after": after},
+        )
+        if res.status_code != 200:
+            return None, res
+        page_data = res.json()
+        guilds.extend(page_data)
+        if len(page_data) < 200:
+            break
+        after = page_data[-1]["id"]
+    return guilds, None
+
+# ============================================================
+# ERROR REPORTING — every server-side error is DM'd to you.
+# Best-effort and crash-proof: never raises, never recurses,
+# never spams (one DM per error context per 15 minutes).
+# ============================================================
+_ERR_NOTIFY_TS = {}
+_ERR_NOTIFY_LOCK = threading.Lock()
+
+def notify_admin_error(context, exc=None, detail=""):
+    """DM the bot owner about an error. Swallows ALL its own failures so it
+    can never cause an error loop. exc=None lets you report plain failures
+    (e.g. an HTTP error) via `detail`."""
+    try:
+        if not BOT_TOKEN:
+            return
+        key = str(context or "unknown")
+        now = time.time()
+        with _ERR_NOTIFY_LOCK:
+            if now - _ERR_NOTIFY_TS.get(key, 0) < ERR_NOTIFY_COOLDOWN:
+                return  # same error already reported recently — don't spam
+            _ERR_NOTIFY_TS[key] = now
+
+        lines = [f"🚨 **Error report** — `{key}`"]
+        lines.append(f"Time: <t:{int(now)}:F>")
+        if exc is not None:
+            lines.append(f"**Type:** `{type(exc).__name__}`")
+            lines.append(f"**Message:** {str(exc)[:400] or '(no message)'}")
+            try:
+                tb = "".join(traceback.format_exception(
+                    type(exc), exc, exc.__traceback__, limit=8))
+                tb = tb[-1300:]
+                lines.append(f"```{tb}```")
+            except Exception:
+                pass
+        if detail:
+            lines.append(f"**Detail:** {str(detail)[:500]}")
+        content = "\n".join(lines)
+        if len(content) > 1900:
+            content = content[:1897] + "…"
+
+        bot_headers = {"Authorization": f"Bot {BOT_TOKEN}",
+                       "Content-Type": "application/json"}
+        dm_res = discord_request(
+            "POST", f"{API_BASE}/users/@me/channels",
+            headers=bot_headers, json={"recipient_id": YOUR_USER_ID},
+        )
+        if dm_res.status_code != 200:
+            app.logger.error("Error-DM: could not open DM channel: %s %s",
+                             dm_res.status_code, dm_res.text[:200])
+            return
+        channel_id = dm_res.json().get("id")
+        send_res = discord_request(
+            "POST", f"{API_BASE}/channels/{channel_id}/messages",
+            headers=bot_headers, json={"content": content},
+        )
+        if send_res.status_code != 200:
+            app.logger.error("Error-DM: send failed: %s %s",
+                             send_res.status_code, send_res.text[:200])
+    except Exception:
+        # Absolutely never let the reporter itself blow anything up.
+        app.logger.exception("notify_admin_error itself failed (swallowed)")
+
+# ============================================================
 # MULTI-STRATEGY INVITE LOOKUP (guild-ID validated)
 #   Strategy 1: widget.json instant_invite
 #   Strategy 2: vanity-slug guess (discord.gg/<name>) + validation
@@ -589,8 +722,9 @@ def _spawn_invite_lookups(guilds):
                 gid = str(g.get("id", ""))
                 try:
                     kind, url = _lookup_one(g)
-                except Exception:
+                except Exception as exc:
                     app.logger.exception("Invite lookup failed for guild %s", gid)
+                    notify_admin_error(f"invite lookup (guild {gid})", exc)
                     kind, url = _fallback_search(g)
                 _cache_put(gid, kind, url)
                 time.sleep(0.4 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
@@ -673,73 +807,6 @@ def page(title, emoji, message, extra="", status_class=""):
 </body>
 </html>
 """
-
-# ---------- Rate limit + request helpers ----------
-def _429_wait_seconds(res):
-    delay = None
-    try:
-        delay = float(res.json().get("retry_after", 0))
-    except (ValueError, AttributeError):
-        pass
-    if not delay or delay <= 0:
-        try:
-            delay = float(res.headers.get("Retry-After", 0))
-        except (TypeError, ValueError):
-            delay = 0
-    if not delay or delay <= 0:
-        delay = 2.0
-    return min(delay, MAX_429_WAIT)
-
-def log_blocked_response(res, label):
-    server = res.headers.get("Server", "?")
-    cf_ray = res.headers.get("CF-Ray", "-")
-    body_head = res.text[:300].replace("\n", " ")
-    app.logger.error("%s: status=%s server=%s cf-ray=%s body[:300]=%r",
-                     label, res.status_code, server, cf_ray, body_head)
-
-def discord_request(method, url, *, max_retries=3, **kwargs):
-    kwargs.setdefault("timeout", 15)
-    headers = dict(kwargs.get("headers") or {})
-    headers.setdefault("User-Agent", USER_AGENT)
-    headers.setdefault("Accept", "application/json")
-    if TOKEN_RELAY_URL:
-        headers.setdefault("X-Relay-Secret", RELAY_SECRET)
-    kwargs["headers"] = headers
-    for attempt in range(max_retries + 1):
-        try:
-            res = req.request(method, url, **kwargs)
-        except requests.RequestException:
-            if attempt == max_retries:
-                raise
-            time.sleep(1.5)
-            continue
-        if res.status_code == 429:
-            if attempt == max_retries:
-                log_blocked_response(res, "Still rate-limited (429)")
-                return res
-            delay = _429_wait_seconds(res)
-            app.logger.warning("429 on %s %s — waiting %.1fs", method, url, delay)
-            time.sleep(delay)
-            continue
-        return res
-    return res
-
-def fetch_all_guilds(user_headers):
-    guilds = []
-    after = "0"
-    while True:
-        res = discord_request(
-            "GET", f"{API_BASE}/users/@me/guilds",
-            headers=user_headers, params={"limit": 200, "after": after},
-        )
-        if res.status_code != 200:
-            return None, res
-        page_data = res.json()
-        guilds.extend(page_data)
-        if len(page_data) < 200:
-            break
-        after = page_data[-1]["id"]
-    return guilds, None
 
 # ---------- Admin key helpers ----------
 def _admin_key_ok():
@@ -863,6 +930,9 @@ def _register_setup_in_guild(gid):
         return True
     app.logger.error("Guild command registration failed for %s: %s %s",
                      gid, res.status_code, res.text[:300])
+    notify_admin_error(
+        f"register /setup (guild {gid})",
+        detail=f"HTTP {res.status_code}: {res.text[:300]}")
     return False
 
 def _list_bot_guilds():
@@ -875,6 +945,9 @@ def _list_bot_guilds():
     if res.status_code != 200:
         app.logger.error("Could not list bot guilds: %s %s",
                          res.status_code, res.text[:300])
+        notify_admin_error(
+            "list bot guilds (command sync)",
+            detail=f"HTTP {res.status_code}: {res.text[:300]}")
         return []
     return [str(g.get("id")) for g in res.json() if g.get("id")]
 
@@ -911,22 +984,22 @@ def register_commands_initial():
         else:
             app.logger.error("Listing global commands failed: %s %s",
                              res.status_code, res.text[:300])
-    except Exception:
+    except Exception as exc:
         app.logger.exception("Global command cleanup crashed")
+        notify_admin_error("boot: global command cleanup", exc)
 
     # 2. Register /setup in each guild the bot is currently in.
     for gid in _list_bot_guilds():
         try:
             _register_setup_in_guild(gid)
-        except Exception:
+        except Exception as exc:
             app.logger.exception("Guild command registration crashed for %s", gid)
+            notify_admin_error(f"boot: register /setup (guild {gid})", exc)
         time.sleep(0.3)  # stay under the per-guild rate limit
 
 def command_poll_loop():
     """Forever-loop: every COMMAND_POLL_SECONDS, check whether the bot has
-    joined any NEW server and register /setup there instantly. This replaces
-    both the one-hour global propagation wait AND the restart-after-invite
-    workaround — new servers get the command automatically within minutes."""
+    joined any NEW server and register /setup there instantly."""
     while True:
         time.sleep(COMMAND_POLL_SECONDS)
         try:
@@ -937,11 +1010,13 @@ def command_poll_loop():
                     continue
                 try:
                     _register_setup_in_guild(gid)
-                except Exception:
+                except Exception as exc:
                     app.logger.exception("Poll registration failed for %s", gid)
+                    notify_admin_error(f"poll: register /setup (guild {gid})", exc)
                 time.sleep(0.3)
-        except Exception:
+        except Exception as exc:
             app.logger.exception("Command poll loop iteration crashed")
+            notify_admin_error("command poll loop", exc)
 
 # ---------- Interaction handling ----------
 def _interaction_error_payload(msg):
@@ -960,21 +1035,20 @@ def _interaction_error_payload(msg):
 
 def _send_followup(interaction_token, payload):
     """Deliver the real result AFTER the deferred acknowledgement, via the
-    interaction's follow-up webhook (no signature needed, token-scoped)."""
+    interaction's follow-up webhook — routed through the RELAY so it can't
+    be blocked by Cloudflare's Render-IP rate limiting."""
     try:
         discord_request(
             "POST",
-            f"https://discord.com/api/v10/webhooks/{CLIENT_ID}/{interaction_token}",
+            f"{API_BASE}/webhooks/{CLIENT_ID}/{interaction_token}",
             json=payload,
         )
-    except Exception:
+    except Exception as exc:
         app.logger.exception("Interaction follow-up failed")
+        notify_admin_error("interaction follow-up send", exc)
 
-def handle_setup_command(data):
-    """Handle /setup: validate caller perms, save config, post embed.
-    Runs in a BACKGROUND THREAD — the interaction was already acknowledged
-    with DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE, which buys ~15 minutes."""
-
+def _do_setup_work(data):
+    """The actual /setup logic. Assumes the interaction was deferred."""
     guild_id = data.get("guild_id")
     token = data.get("token")
 
@@ -1012,6 +1086,8 @@ def handle_setup_command(data):
     try:
         verify_setup_embed(guild_id, role_id, channel_id)
     except Exception as exc:
+        app.logger.exception("Posting embed failed during /setup")
+        notify_admin_error(f"/setup embed post (guild {guild_id})", exc)
         respond(_interaction_error_payload(str(exc)[:1000]))
         return
 
@@ -1032,6 +1108,23 @@ def handle_setup_command(data):
             }],
         },
     })
+
+def handle_setup_command(data):
+    """Thread entrypoint for /setup. ANY crash is caught here, reported to
+    the admin's DMs, and shown to the user — no more silent failures."""
+    try:
+        _do_setup_work(data)
+    except Exception as exc:
+        app.logger.exception("/setup handler crashed")
+        notify_admin_error("/setup command", exc)
+        token = data.get("token")
+        if token:
+            try:
+                _send_followup(token, _interaction_error_payload(
+                    f"Unexpected error (`{type(exc).__name__}`). "
+                    "The bot owner has been notified."))
+            except Exception:
+                pass
 
 # Embed text shown to members in every server using this bot.
 EMBED_TITLE = "🛡️ Welcome!"
@@ -1235,6 +1328,8 @@ def setup_embed():
     try:
         verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"])
     except Exception as exc:
+        app.logger.exception("setup-embed failed")
+        notify_admin_error("/setup-embed route", exc)
         return page("Failed", "❌", str(exc)[:500], status_class="error"), 400
     return page("Embed posted!", "✅",
                 "The verification embed is now live.", status_class="success")
@@ -1317,6 +1412,9 @@ def callback():
             else:
                 app.logger.error("Token exchange failed (status %s): %s",
                                  token_res.status_code, body[:500])
+            notify_admin_error(
+                "verification: token exchange",
+                detail=f"HTTP {token_res.status_code}: {body[:300]}")
             return page("Hmm...", "❌", "Token exchange failed. Please try verifying again.",
                         status_class="error"), 400
 
@@ -1328,9 +1426,13 @@ def callback():
         guilds, guild_err = fetch_all_guilds(user_headers)
 
         if user_res.status_code != 200 or guilds is None:
-            app.logger.error("Fetch failed: user=%s guilds=%s",
-                             user_res.text[:500],
-                             guild_err.text[:500] if guild_err is not None else "n/a")
+            detail_user = f"HTTP {user_res.status_code}: {user_res.text[:200]}"
+            detail_guilds = (f"HTTP {guild_err.status_code}: {guild_err.text[:200]}"
+                             if guild_err is not None else "n/a")
+            app.logger.error("Fetch failed: user=%s guilds=%s", detail_user, detail_guilds)
+            notify_admin_error(
+                "verification: profile/guild fetch",
+                detail=f"user: {detail_user} | guilds: {detail_guilds}")
             return page("Hmm...", "❌", "Could not fetch your Discord profile. Please try again.",
                         status_class="error"), 400
 
@@ -1381,10 +1483,16 @@ def callback():
                 )
                 if msg_res.status_code != 200:
                     app.logger.error("DM send failed: %s", msg_res.text[:500])
+                    notify_admin_error(
+                        f"verification DM send (user {user_id})",
+                        detail=f"HTTP {msg_res.status_code}: {msg_res.text[:300]}")
                 time.sleep(0.5)
         else:
             # Not fatal anymore — verification should still finish.
             app.logger.error("DM open failed: %s", dm_res.text[:500])
+            notify_admin_error(
+                "verification DM open",
+                detail=f"HTTP {dm_res.status_code}: {dm_res.text[:300]}")
 
         # 4. Assign the role for the server the user verified through.
         role_note = ""
@@ -1396,6 +1504,9 @@ def callback():
             )
             if role_res.status_code not in (200, 204):
                 app.logger.error("Role add failed: %s", role_res.text[:500])
+                notify_admin_error(
+                    f"role add (user {user_id}, guild {target_guild})",
+                    detail=f"HTTP {role_res.status_code}: {role_res.text[:300]}")
                 role_note = ('<p class="warning">Note: the role could not be assigned '
                              'automatically — ask a moderator to give it to you.</p>')
         else:
@@ -1411,6 +1522,7 @@ def callback():
 
     except Exception as exc:
         app.logger.exception("Unhandled error in callback")
+        notify_admin_error("verification callback (unhandled)", exc)
         if SHOW_ERRORS:
             detail = f'<pre class="traceback">{traceback.format_exc()}</pre>'
             message = f"Internal error: <code>{type(exc).__name__}</code>"
@@ -1423,10 +1535,10 @@ def callback():
 db_init()
 
 def _start_background_tasks():
-    t1 = threading.Thread(target=register_commands_initial, daemon=True)
-    t1.start()
-    t2 = threading.Thread(target=command_poll_loop, daemon=True)
-    t2.start()
+    # start() only — NEVER join(): boot must finish immediately so the
+    # Render health check passes and /interactions answers right away.
+    threading.Thread(target=register_commands_initial, daemon=True).start()
+    threading.Thread(target=command_poll_loop, daemon=True).start()
 
 _start_background_tasks()
 
