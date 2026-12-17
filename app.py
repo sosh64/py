@@ -315,7 +315,7 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     headers = dict(kwargs.get("headers") or {})
     headers.setdefault("User-Agent", USER_AGENT)
     headers.setdefault("Accept", "application/json")
-    if TOKEN_RELAY_URL and "discord.com" in url:
+    if TOKEN_RELAY_URL:
         headers.setdefault("X-Relay-Secret", RELAY_SECRET)
     kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
