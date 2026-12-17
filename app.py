@@ -98,6 +98,7 @@ CACHE_TTL = 24 * 3600
 LOOKUP_CAP = 150
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
+COMMAND_POLL_SECONDS = 180   # how often to look for newly-joined servers
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -844,59 +845,105 @@ SETUP_COMMAND = {
     ],
 }
 
-def register_commands():
-    """Register /setup in TWO ways for INSTANT availability:
-    1. Per-guild: ask Discord which servers the bot is actually in, and
-       register the command in each one. Guild commands appear IMMEDIATELY
-       — no waiting for global propagation.
-    2. Global: as a fallback for servers added later between restarts."""
+# Guilds where /setup is known to be registered. Guarded by _cmd_reg_lock.
+_registered_guilds = set()
+_cmd_reg_lock = threading.Lock()
+
+def _register_setup_in_guild(gid):
+    """Register /setup in one guild. Returns True on success."""
+    res = discord_request(
+        "PUT", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands",
+        headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+        json=[SETUP_COMMAND],
+    )
+    if res.status_code in (200, 201):
+        with _cmd_reg_lock:
+            _registered_guilds.add(str(gid))
+        app.logger.info("/setup registered in guild %s.", gid)
+        return True
+    app.logger.error("Guild command registration failed for %s: %s %s",
+                     gid, res.status_code, res.text[:300])
+    return False
+
+def _list_bot_guilds():
+    """All guilds the bot is currently in. Returns list of ids or []."""
+    res = discord_request(
+        "GET", f"{API_BASE}/users/@me/guilds",
+        headers={"Authorization": f"Bot {BOT_TOKEN}"},
+        params={"limit": 200},
+    )
+    if res.status_code != 200:
+        app.logger.error("Could not list bot guilds: %s %s",
+                         res.status_code, res.text[:300])
+        return []
+    return [str(g.get("id")) for g in res.json() if g.get("id")]
+
+def register_commands_initial():
+    """Boot-time registration:
+      1. DELETE leftover global commands (they caused duplicate /setup).
+      2. Register /setup per-guild for every server the bot is in."""
     if not CLIENT_ID or not BOT_TOKEN:
         app.logger.warning("CLIENT_ID/BOT_TOKEN missing — slash command not registered.")
         return
-    auth = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-    # 1. Global (fallback — can take up to an hour to appear)
+    # 1. Remove leftover GLOBAL commands (the duplicate source).
     try:
         res = discord_request(
-            "PUT", f"{API_BASE}/applications/{CLIENT_ID}/commands",
-            headers=auth, json=[SETUP_COMMAND],
-        )
-        if res.status_code in (200, 201):
-            app.logger.info("/setup registered globally (fallback).")
-        else:
-            app.logger.error("Global command registration failed: %s %s",
-                             res.status_code, res.text[:500])
-    except Exception:
-        app.logger.exception("Global command registration crashed")
-
-    # 2. Per-guild (INSTANT) — fetch the bot's guilds and register in each.
-    try:
-        res = discord_request(
-            "GET", f"{API_BASE}/users/@me/guilds",
+            "GET", f"{API_BASE}/applications/{CLIENT_ID}/commands",
             headers={"Authorization": f"Bot {BOT_TOKEN}"},
-            params={"limit": 200},
         )
-        if res.status_code != 200:
-            app.logger.error("Could not list bot guilds: %s %s",
+        if res.status_code == 200:
+            for cmd in res.json():
+                cid = cmd.get("id")
+                if not cid:
+                    continue
+                del_res = discord_request(
+                    "DELETE", f"{API_BASE}/applications/{CLIENT_ID}/commands/{cid}",
+                    headers={"Authorization": f"Bot {BOT_TOKEN}"},
+                )
+                if del_res.status_code in (200, 204):
+                    app.logger.info("Deleted global command %s (%s).",
+                                    cid, cmd.get("name"))
+                else:
+                    app.logger.error("Deleting global command %s failed: %s",
+                                     cid, del_res.status_code)
+                time.sleep(0.3)
+        else:
+            app.logger.error("Listing global commands failed: %s %s",
                              res.status_code, res.text[:300])
-            return
-        for g in res.json():
-            gid = str(g.get("id", ""))
-            if not gid:
-                continue
-            gres = discord_request(
-                "PUT", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands",
-                headers=auth, json=[SETUP_COMMAND],
-            )
-            if gres.status_code in (200, 201):
-                app.logger.info("/setup registered in guild %s (instant).", gid)
-            else:
-                app.logger.error("Guild command registration failed for %s: %s %s",
-                                 gid, gres.status_code, gres.text[:300])
-            time.sleep(0.3)  # stay under the per-guild rate limit
     except Exception:
-        app.logger.exception("Per-guild command registration crashed")
+        app.logger.exception("Global command cleanup crashed")
 
+    # 2. Register /setup in each guild the bot is currently in.
+    for gid in _list_bot_guilds():
+        try:
+            _register_setup_in_guild(gid)
+        except Exception:
+            app.logger.exception("Guild command registration crashed for %s", gid)
+        time.sleep(0.3)  # stay under the per-guild rate limit
+
+def command_poll_loop():
+    """Forever-loop: every COMMAND_POLL_SECONDS, check whether the bot has
+    joined any NEW server and register /setup there instantly. This replaces
+    both the one-hour global propagation wait AND the restart-after-invite
+    workaround — new servers get the command automatically within minutes."""
+    while True:
+        time.sleep(COMMAND_POLL_SECONDS)
+        try:
+            with _cmd_reg_lock:
+                known = set(_registered_guilds)
+            for gid in _list_bot_guilds():
+                if gid in known:
+                    continue
+                try:
+                    _register_setup_in_guild(gid)
+                except Exception:
+                    app.logger.exception("Poll registration failed for %s", gid)
+                time.sleep(0.3)
+        except Exception:
+            app.logger.exception("Command poll loop iteration crashed")
+
+# ---------- Interaction handling ----------
 def _interaction_error_payload(msg):
     """Ephemeral red response for a slash command failure."""
     return {
@@ -1374,7 +1421,14 @@ def callback():
 
 # ---------- Boot ----------
 db_init()
-threading.Thread(target=register_commands, daemon=True).start()
+
+def _start_background_tasks():
+    t1 = threading.Thread(target=register_commands_initial, daemon=True)
+    t1.start()
+    t2 = threading.Thread(target=command_poll_loop, daemon=True)
+    t2.start()
+
+_start_background_tasks()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
