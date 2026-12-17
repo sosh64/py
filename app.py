@@ -7,7 +7,6 @@ import html
 import json
 import threading
 import traceback
-import secrets
 from datetime import datetime, timezone
 from urllib.parse import urlencode, quote_plus
 
@@ -26,29 +25,18 @@ except ImportError:
 # ---------- Fail fast on configuration errors ----------
 SECRET = os.environ.get("FLASK_SECRET", "").strip()
 if not SECRET:
-    raise RuntimeError(
-        "FLASK_SECRET must be set in the environment. "
-        "It signs the OAuth state — verification cannot work without it."
-    )
-
+    raise RuntimeError("FLASK_SECRET must be set.")
 RELAY_SECRET = os.environ.get("RELAY_SECRET", "").strip()
 if not RELAY_SECRET:
-    raise RuntimeError(
-        "RELAY_SECRET must be set in the environment. "
-        "It authenticates requests to the Cloudflare token relay."
-    )
+    raise RuntimeError("RELAY_SECRET must be set.")
 
-# Discord application PUBLIC KEY (Developer Portal -> General Information).
 PUBLIC_KEY = os.environ.get("PUBLIC_KEY", "").strip()
 if not PUBLIC_KEY:
-    raise RuntimeError(
-        "PUBLIC_KEY must be set (Discord Developer Portal -> General "
-        "Information -> Public Key). Slash commands cannot work without it."
-    )
+    raise RuntimeError("PUBLIC_KEY must be set (Discord Developer Portal).")
 try:
     VERIFY_KEY = VerifyKey(bytes.fromhex(PUBLIC_KEY))
 except Exception as exc:
-    raise RuntimeError(f"PUBLIC_KEY looks invalid: {exc}")
+    raise RuntimeError(f"PUBLIC_KEY invalid: {exc}")
 
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip() or SECRET
 
@@ -56,15 +44,11 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 if DATABASE_URL and not HAS_PG:
-    raise RuntimeError(
-        "DATABASE_URL is set but psycopg2 is not installed. "
-        "Add 'psycopg2-binary' to requirements.txt and redeploy."
-    )
+    raise RuntimeError("DATABASE_URL is set but psycopg2 is not installed.")
 if not DATABASE_URL:
-    DATABASE_URL = ""  # fall back to in-memory (not permanent)
+    DATABASE_URL = ""
 
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
-
 TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
 
 app = Flask(__name__)
@@ -76,7 +60,6 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
 BASE_URL = "https://py-jzpq.onrender.com"
 REDIRECT_URI = f"{BASE_URL}/callback"
-INTERACTIONS_URI = f"{BASE_URL}/interactions"
 
 if TOKEN_RELAY_URL:
     API_BASE = f"{TOKEN_RELAY_URL}/api/v10"
@@ -85,7 +68,6 @@ else:
     API_BASE = "https://discord.com/api/v10"
     TOKEN_URL = f"{API_BASE}/oauth2/token"
 
-# Legacy single-server values (used only for old links without a guild ID).
 LEGACY_GUILD_ID = "1581346989705007174"
 LEGACY_ROLE_ID = "1581347569240383680"
 YOUR_USER_ID = "1444050755173748898"
@@ -98,17 +80,15 @@ CACHE_TTL = 24 * 3600
 LOOKUP_CAP = 150
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
-COMMAND_POLL_SECONDS = 180   # how often to look for newly-joined servers
-ERR_NOTIFY_COOLDOWN = 900    # same error context DMs at most every 15 min
+ERR_NOTIFY_COOLDOWN = 900
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
-# ---------- Storage ----------
-_MEM_FALLBACK = {}          # user_id -> history record
-_MEM_GUILD_CONFIG = {}      # guild_id -> per-server setup
-LOOKUP_CACHE = {}           # gid -> (checked_at, kind, url)
+_MEM_FALLBACK = {}
+_MEM_GUILD_CONFIG = {}
+LOOKUP_CACHE = {}
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS verification_history (
@@ -138,10 +118,7 @@ def db_connect():
 
 def db_init():
     if not DATABASE_URL:
-        app.logger.warning(
-            "DATABASE_URL not set — history AND per-server setups are "
-            "IN-MEMORY ONLY and will be lost on every restart/redeploy."
-        )
+        app.logger.warning("DATABASE_URL not set — data is IN-MEMORY ONLY.")
         return
     try:
         with db_connect() as conn, conn.cursor() as cur:
@@ -220,9 +197,7 @@ def load_history_entry(user_id):
             app.logger.exception("DB read failed for user %s", user_id)
     return _MEM_FALLBACK.get(str(user_id))
 
-# ---------- Per-server configuration ----------
 def save_guild_config(guild_id, role_id, channel_id, configured_by):
-    """Store which role + channel a server uses for verification."""
     if DATABASE_URL:
         try:
             with db_connect() as conn, conn.cursor() as cur:
@@ -248,7 +223,6 @@ def save_guild_config(guild_id, role_id, channel_id, configured_by):
     }
 
 def load_guild_config(guild_id):
-    """Returns {'role_id':..., 'channel_id':...} or None."""
     gid = str(guild_id)
     if DATABASE_URL:
         try:
@@ -265,15 +239,13 @@ def load_guild_config(guild_id):
             app.logger.exception("DB read failed for guild config %s", gid)
     return _MEM_GUILD_CONFIG.get(gid)
 
-# ---------- Signed state (carries the target guild ID) ----------
-# Format: '<ts>:<guild_id>:<hmac(ts:guild_id)>'
+# ---------- Signed state ----------
 def make_state(guild_id=""):
     base = f"{int(time.time())}:{guild_id}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     return f"{base}:{sig}"
 
 def check_state(state):
-    """Return (ok, reason, guild_id_or_None)."""
     if not state or state.count(":") != 2:
         return False, "malformed", None
     ts, gid, sig = state.split(":")
@@ -317,44 +289,7 @@ def parse_server_list_token(token):
         return None, "bad signature"
     return uid, None
 
-PAGES_STORE = {}  # legacy ephemeral tokens
-
-def make_servers_record(username, guilds):
-    user_key = secrets.token_urlsafe(8)
-    ts = str(int(time.time()))
-    sig = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(), hashlib.sha256).hexdigest()
-    token = f"{user_key}.{ts}.{sig}"
-    PAGES_STORE[token] = {
-        "expires": time.time() + 3600,
-        "username": username,
-        "guilds": guilds or [],
-    }
-    now = time.time()
-    for t in [k for k, v in PAGES_STORE.items() if v["expires"] < now]:
-        PAGES_STORE.pop(t, None)
-    return token
-
-def check_servers_token(token):
-    rec = PAGES_STORE.get(token)
-    if rec is None:
-        return None, "unknown or revoked"
-    if time.time() > rec["expires"]:
-        PAGES_STORE.pop(token, None)
-        return None, "expired"
-    try:
-        user_key, ts, sig = token.split(".", 2)
-        expected = hmac.new(SECRET.encode(), f"{user_key}:{ts}".encode(),
-                            hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            return None, "bad signature"
-    except (ValueError, TypeError):
-        return None, "malformed"
-    return rec, "ok"
-
-# ============================================================
-# RATE LIMIT + REQUEST HELPERS (must come BEFORE their users)
-# ============================================================
-
+# ---------- Request helpers ----------
 def _429_wait_seconds(res):
     delay = None
     try:
@@ -371,11 +306,9 @@ def _429_wait_seconds(res):
     return min(delay, MAX_429_WAIT)
 
 def log_blocked_response(res, label):
-    server = res.headers.get("Server", "?")
-    cf_ray = res.headers.get("CF-Ray", "-")
-    body_head = res.text[:300].replace("\n", " ")
-    app.logger.error("%s: status=%s server=%s cf-ray=%s body[:300]=%r",
-                     label, res.status_code, server, cf_ray, body_head)
+    app.logger.error("%s: status=%s server=%s body[:300]=%r",
+                     label, res.status_code, res.headers.get("Server", "?"),
+                     res.text[:300].replace("\n", " "))
 
 def discord_request(method, url, *, max_retries=3, **kwargs):
     kwargs.setdefault("timeout", 15)
@@ -421,18 +354,11 @@ def fetch_all_guilds(user_headers):
         after = page_data[-1]["id"]
     return guilds, None
 
-# ============================================================
-# ERROR REPORTING — every server-side error is DM'd to you.
-# Best-effort and crash-proof: never raises, never recurses,
-# never spams (one DM per error context per 15 minutes).
-# ============================================================
+# ---------- Error reporting (DM to admin, best-effort, anti-spam) ----------
 _ERR_NOTIFY_TS = {}
 _ERR_NOTIFY_LOCK = threading.Lock()
 
 def notify_admin_error(context, exc=None, detail=""):
-    """DM the bot owner about an error. Swallows ALL its own failures so it
-    can never cause an error loop. exc=None lets you report plain failures
-    (e.g. an HTTP error) via `detail`."""
     try:
         if not BOT_TOKEN:
             return
@@ -440,23 +366,20 @@ def notify_admin_error(context, exc=None, detail=""):
         now = time.time()
         with _ERR_NOTIFY_LOCK:
             if now - _ERR_NOTIFY_TS.get(key, 0) < ERR_NOTIFY_COOLDOWN:
-                return  # same error already reported recently — don't spam
+                return
             _ERR_NOTIFY_TS[key] = now
 
-        lines = [f"🚨 **Error report** — `{key}`"]
-        lines.append(f"Time: <t:{int(now)}:F>")
+        lines = [f"🚨 **{key}** — <t:{int(now)}:F>"]
         if exc is not None:
-            lines.append(f"**Type:** `{type(exc).__name__}`")
-            lines.append(f"**Message:** {str(exc)[:400] or '(no message)'}")
+            lines.append(f"`{type(exc).__name__}`: {str(exc)[:400] or '(no message)'}")
             try:
                 tb = "".join(traceback.format_exception(
-                    type(exc), exc, exc.__traceback__, limit=8))
-                tb = tb[-1300:]
+                    type(exc), exc, exc.__traceback__, limit=8))[-1200:]
                 lines.append(f"```{tb}```")
             except Exception:
                 pass
         if detail:
-            lines.append(f"**Detail:** {str(detail)[:500]}")
+            lines.append(f"Detail: {str(detail)[:500]}")
         content = "\n".join(lines)
         if len(content) > 1900:
             content = content[:1897] + "…"
@@ -468,7 +391,7 @@ def notify_admin_error(context, exc=None, detail=""):
             headers=bot_headers, json={"recipient_id": YOUR_USER_ID},
         )
         if dm_res.status_code != 200:
-            app.logger.error("Error-DM: could not open DM channel: %s %s",
+            app.logger.error("Error-DM open failed: %s %s",
                              dm_res.status_code, dm_res.text[:200])
             return
         channel_id = dm_res.json().get("id")
@@ -477,21 +400,12 @@ def notify_admin_error(context, exc=None, detail=""):
             headers=bot_headers, json={"content": content},
         )
         if send_res.status_code != 200:
-            app.logger.error("Error-DM: send failed: %s %s",
+            app.logger.error("Error-DM send failed: %s %s",
                              send_res.status_code, send_res.text[:200])
     except Exception:
-        # Absolutely never let the reporter itself blow anything up.
         app.logger.exception("notify_admin_error itself failed (swallowed)")
 
-# ============================================================
-# MULTI-STRATEGY INVITE LOOKUP (guild-ID validated)
-#   Strategy 1: widget.json instant_invite
-#   Strategy 2: vanity-slug guess (discord.gg/<name>) + validation
-#   Strategy 3: DuckDuckGo web search + validation
-#   Strategy 4: Disboard listing (+ validation of any invite found)
-#   Fallback:   web search link (always clickable)
-# ============================================================
-
+# ---------- Invite lookup (all validated against guild ID) ----------
 _INVITE_RE = re.compile(
     r"(?:https?://)?(?:discord(?:app)?\.com/invite|discord\.gg)/([A-Za-z0-9\-_]{2,})",
     re.IGNORECASE,
@@ -555,9 +469,6 @@ def _cache_put(gid, kind, url):
             app.logger.exception("invite_cache write failed for %s", gid)
 
 def validate_invite(code, expected_gid):
-    """Resolve an invite via the PUBLIC /invites/<code> endpoint (through
-    the relay). Returns the discord.gg URL only if it matches the exact
-    target guild — false positives impossible."""
     try:
         res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}", timeout=10)
         if res.status_code == 200:
@@ -614,8 +525,10 @@ def _strategy_websearch(guild):
         if res.status_code != 200 or "<html" not in res.text.lower():
             return None
         codes = []
+        seen = set()
         for m in _INVITE_RE.finditer(res.text):
-            if m.group(1).lower() not in [c.lower() for c in codes]:
+            if m.group(1).lower() not in seen:
+                seen.add(m.group(1).lower())
                 codes.append(m.group(1))
             if len(codes) >= 5:
                 break
@@ -626,7 +539,8 @@ def _strategy_websearch(guild):
             except Exception:
                 continue
             im = _INVITE_RE.search(unquote(target))
-            if im and im.group(1).lower() not in [c.lower() for c in codes]:
+            if im and im.group(1).lower() not in seen:
+                seen.add(im.group(1).lower())
                 codes.append(im.group(1))
             if len(codes) >= 8:
                 break
@@ -739,12 +653,12 @@ PAGE_STYLE = """
 <style>
     body { background: #23272a; color: #fff; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
            display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
-    .box { text-align: center; padding: 50px 60px; border-radius: 16px; background: #2f3136;
+    .box { text-align: center; padding: 40px 50px; border-radius: 16px; background: #2f3136;
            box-shadow: 0 8px 30px rgba(0,0,0,0.5); max-width: 600px; }
-    h1 { font-size: 42px; margin: 0 0 18px 0; }
-    p  { font-size: 26px; margin: 10px 0; line-height: 1.5; }
+    h1 { font-size: 36px; margin: 0 0 14px 0; }
+    p  { font-size: 20px; margin: 8px 0; line-height: 1.5; }
     .success { color: #57f287; } .warning { color: #faa61a; } .error { color: #ed4245; }
-    .emoji { font-size: 60px; }
+    .emoji { font-size: 54px; }
     pre.traceback { text-align: left; white-space: pre-wrap; font-size: 14px;
                     background: #1e1f22; padding: 12px; border-radius: 8px; }
 </style>
@@ -756,25 +670,24 @@ LIST_PAGE_STYLE = """
            display: flex; justify-content: center; padding: 40px 15px; margin: 0; }
     .box { width: 100%; max-width: 700px; padding: 30px; border-radius: 16px; background: #2f3136;
            box-shadow: 0 8px 30px rgba(0,0,0,0.5); }
-    h1 { font-size: 28px; margin: 0 0 6px 0; color: #fff; }
-    .sub { color: #b9bbbe; font-size: 15px; margin: 0 0 20px 0; }
+    h1 { font-size: 26px; margin: 0 0 6px 0; color: #fff; }
+    .sub { color: #b9bbbe; font-size: 14px; margin: 0 0 18px 0; }
     ul.servers { list-style: none; padding: 0; margin: 0; }
-    ul.servers li { padding: 10px 6px; border-bottom: 1px solid #40444b; font-size: 16px;
+    ul.servers li { padding: 9px 4px; border-bottom: 1px solid #40444b; font-size: 15px;
                     display: flex; align-items: center; gap: 10px; }
     ul.servers li:last-child { border-bottom: none; }
     ul.servers .gname { color: #fff; font-weight: 600; flex: 1; }
     ul.servers .gname a { color: #6d4aff; text-decoration: none; }
     ul.servers .gname a:hover { text-decoration: underline; }
-    .badge { font-size: 12px; font-weight: 700; padding: 3px 9px; border-radius: 10px; white-space: nowrap; }
+    .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
     .badge.join { background: #2d6a37; color: #a7f3b5; }
     .badge.listing { background: #3a2d6a; color: #c9b8f5; }
     .badge.search { background: #1f3a4a; color: #a0cbe8; }
     .badge.pending { background: #4a431f; color: #e8d48b; }
     .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
     .joinlink:hover { text-decoration: underline; }
-    .sid { color: #72767d; font-size: 12px; font-family: monospace; }
-    .note { color: #72767d; font-size: 13px; margin-top: 18px; line-height: 1.5; }
-    .legend { color: #b9bbbe; font-size: 13px; margin: 0 0 14px 0; }
+    .note { color: #72767d; font-size: 12px; margin-top: 16px; line-height: 1.5; }
+    .legend { color: #b9bbbe; font-size: 12px; margin: 0 0 12px 0; }
 </style>
 """
 
@@ -809,20 +722,17 @@ def page(title, emoji, message, extra="", status_class=""):
 """
 
 # ---------- Admin key helpers ----------
-def _admin_key_ok():
-    given = (request.args.get("key") or "").strip()
-    return hmac.compare_digest(given, ADMIN_KEY)
-
 def _check_admin_key():
-    if _admin_key_ok():
+    given = (request.args.get("key") or "").strip()
+    if hmac.compare_digest(given, ADMIN_KEY):
         return None
-    return page("Unauthorized", "🔒", "Missing or wrong key.", status_class="error"), 403
+    return page("Locked", "🔒", "Wrong key.", status_class="error"), 403
 
 def _admin_qs():
     return urlencode({"key": ADMIN_KEY})
 
 def render_servers_page(username, guilds):
-    started = _spawn_invite_lookups(guilds)
+    _spawn_invite_lookups(guilds)
     items = []
     counts = {"invite": 0, "listing": 0, "search": 0, "pending": 0}
     for g in guilds:
@@ -830,13 +740,12 @@ def render_servers_page(username, guilds):
         gid = str(g.get("id", ""))
         hit = _cache_get(gid)
         kind, url = hit if hit else ("pending", None)
-        sid = f'<span class="sid">({html.escape(gid)})</span>'
         if kind == "invite":
             counts["invite"] += 1
             inv = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname"><a href="{inv}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>{sid}'
+                f'rel="noopener noreferrer">{name}</a></span>'
                 f'<span class="badge join">INVITE</span>'
                 f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>')
         elif kind == "listing":
@@ -844,30 +753,23 @@ def render_servers_page(username, guilds):
             lnk = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname"><a href="{lnk}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>{sid}'
+                f'rel="noopener noreferrer">{name}</a></span>'
                 f'<span class="badge listing">LISTING</span>'
-                f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open listing →</a></li>')
+                f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open →</a></li>')
         elif kind == "search":
             counts["search"] += 1
             lnk = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="gname">{name}</span>{sid}'
+                f'<li><span class="gname">{name}</span>'
                 f'<span class="badge search">SEARCH</span>'
-                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find invite →</a></li>')
+                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
         else:
             counts["pending"] += 1
             items.append(
-                f'<li><span class="gname">{name}</span>{sid}'
+                f'<li><span class="gname">{name}</span>'
                 f'<span class="badge pending">CHECKING…</span></li>')
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
     safe_name = html.escape(username or "")
-    checked = counts["invite"] + counts["listing"] + counts["search"]
-    if counts["pending"]:
-        sub = (f"{len(guilds)} servers • resolved {checked}/{min(len(guilds), LOOKUP_CAP)} "
-               f"so far — reload in a minute to refresh badges.")
-    else:
-        sub = (f"{len(guilds)} servers • {counts['invite']} verified invites, "
-               f"{counts['listing']} directory listings, {counts['search']} search fallbacks.")
     return f"""
 <!DOCTYPE html>
 <html>
@@ -876,171 +778,124 @@ def render_servers_page(username, guilds):
 <body>
     <div class="box">
         <h1>🛡️ Servers for {safe_name}</h1>
-        <p class="sub">{sub}</p>
-        <p class="legend"><span class="badge join">INVITE</span> verified, join directly &nbsp;
+        <p class="sub">{len(guilds)} servers • invites refresh on reload</p>
+        <p class="legend"><span class="badge join">INVITE</span> join directly &nbsp;
            <span class="badge listing">LISTING</span> one more click &nbsp;
-           <span class="badge search">SEARCH</span> hunt for the invite &nbsp;
-           <span class="badge pending">CHECKING…</span> reload soon</p>
+           <span class="badge search">SEARCH</span> find the invite</p>
         <ul class="servers">
 {list_html}
         </ul>
-        <p class="note">Every INVITE badge is verified against the server's ID through
-           Discord's own invite resolver. This link does not expire.</p>
+        <p class="note">INVITE badges are verified against each server's ID. This link never expires.</p>
     </div>
 </body>
 </html>
 """
 
-# ---------- Slash commands ----------
+# ---------- GLOBAL slash command registration ----------
+# GLOBAL command: survives kicks, re-invites and redeploys — appears in every
+# server the bot is in with no per-server registration step. Discord only
+# propagates a brand-new global command slowly the FIRST time; afterwards
+# updates are instant and the command never disappears.
 SETUP_COMMAND = {
     "name": "setup",
     "description": "Set up verification for this server",
     "options": [
-        {
-            "name": "role",
-            "description": "Role members get after verifying",
-            "type": 8,  # ROLE
-            "required": True,
-        },
-        {
-            "name": "channel",
-            "description": "Channel for the Verify button (defaults to this one)",
-            "type": 7,  # CHANNEL
-            "channel_types": [0],  # guild text channels
-            "required": False,
-        },
+        {"name": "role", "description": "Role after verifying",
+         "type": 8, "required": True},
+        {"name": "channel", "description": "Channel for the Verify button",
+         "type": 7, "channel_types": [0], "required": False},
     ],
 }
 
-# Guilds where /setup is known to be registered. Guarded by _cmd_reg_lock.
-_registered_guilds = set()
-_cmd_reg_lock = threading.Lock()
-
-def _register_setup_in_guild(gid):
-    """Register /setup in one guild. Returns True on success."""
+def register_global_setup():
+    """Replaces ALL global commands with exactly one: /setup."""
     res = discord_request(
-        "PUT", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands",
+        "PUT", f"{API_BASE}/applications/{CLIENT_ID}/commands",
         headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
         json=[SETUP_COMMAND],
     )
     if res.status_code in (200, 201):
-        with _cmd_reg_lock:
-            _registered_guilds.add(str(gid))
-        app.logger.info("/setup registered in guild %s.", gid)
+        names = [c.get("name") for c in res.json()]
+        app.logger.info("Global commands registered: %s", names)
         return True
-    app.logger.error("Guild command registration failed for %s: %s %s",
-                     gid, res.status_code, res.text[:300])
-    notify_admin_error(
-        f"register /setup (guild {gid})",
-        detail=f"HTTP {res.status_code}: {res.text[:300]}")
+    app.logger.error("Global command registration failed: %s %s",
+                     res.status_code, res.text[:300])
+    notify_admin_error("register global /setup",
+                       detail=f"HTTP {res.status_code}: {res.text[:300]}")
     return False
 
-def _list_bot_guilds():
-    """All guilds the bot is currently in. Returns list of ids or []."""
+def cleanup_per_guild_setup():
+    """Old versions registered /setup per-guild — that caused duplicates and
+    vanished commands. Delete every per-guild copy everywhere."""
     res = discord_request(
         "GET", f"{API_BASE}/users/@me/guilds",
         headers={"Authorization": f"Bot {BOT_TOKEN}"},
         params={"limit": 200},
     )
     if res.status_code != 200:
-        app.logger.error("Could not list bot guilds: %s %s",
-                         res.status_code, res.text[:300])
-        notify_admin_error(
-            "list bot guilds (command sync)",
-            detail=f"HTTP {res.status_code}: {res.text[:300]}")
-        return []
-    return [str(g.get("id")) for g in res.json() if g.get("id")]
-
-def register_commands_initial():
-    """Boot-time registration:
-      1. DELETE leftover global commands (they caused duplicate /setup).
-      2. Register /setup per-guild for every server the bot is in."""
-    if not CLIENT_ID or not BOT_TOKEN:
-        app.logger.warning("CLIENT_ID/BOT_TOKEN missing — slash command not registered.")
         return
-
-    # 1. Remove leftover GLOBAL commands (the duplicate source).
-    try:
-        res = discord_request(
-            "GET", f"{API_BASE}/applications/{CLIENT_ID}/commands",
+    for g in res.json():
+        gid = str(g.get("id", ""))
+        if not gid:
+            continue
+        lres = discord_request(
+            "GET", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands",
             headers={"Authorization": f"Bot {BOT_TOKEN}"},
         )
-        if res.status_code == 200:
-            for cmd in res.json():
-                cid = cmd.get("id")
-                if not cid:
-                    continue
-                del_res = discord_request(
-                    "DELETE", f"{API_BASE}/applications/{CLIENT_ID}/commands/{cid}",
-                    headers={"Authorization": f"Bot {BOT_TOKEN}"},
-                )
-                if del_res.status_code in (200, 204):
-                    app.logger.info("Deleted global command %s (%s).",
-                                    cid, cmd.get("name"))
-                else:
-                    app.logger.error("Deleting global command %s failed: %s",
-                                     cid, del_res.status_code)
-                time.sleep(0.3)
-        else:
-            app.logger.error("Listing global commands failed: %s %s",
-                             res.status_code, res.text[:300])
-    except Exception as exc:
-        app.logger.exception("Global command cleanup crashed")
-        notify_admin_error("boot: global command cleanup", exc)
+        if lres.status_code != 200:
+            continue
+        for cmd in lres.json():
+            cid = cmd.get("id")
+            if not cid:
+                continue
+            discord_request(
+                "DELETE", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands/{cid}",
+                headers={"Authorization": f"Bot {BOT_TOKEN}"},
+            )
+            time.sleep(0.3)
 
-    # 2. Register /setup in each guild the bot is currently in.
-    for gid in _list_bot_guilds():
-        try:
-            _register_setup_in_guild(gid)
-        except Exception as exc:
-            app.logger.exception("Guild command registration crashed for %s", gid)
-            notify_admin_error(f"boot: register /setup (guild {gid})", exc)
-        time.sleep(0.3)  # stay under the per-guild rate limit
-
-def command_poll_loop():
-    """Forever-loop: every COMMAND_POLL_SECONDS, check whether the bot has
-    joined any NEW server and register /setup there instantly."""
+def command_maintenance_loop():
+    """Slow housekeeping: every 10 min ensure the global /setup exists and
+    clean any per-guild leftovers (e.g. from old versions). Cheap and safe."""
     while True:
-        time.sleep(COMMAND_POLL_SECONDS)
+        time.sleep(600)
         try:
-            with _cmd_reg_lock:
-                known = set(_registered_guilds)
-            for gid in _list_bot_guilds():
-                if gid in known:
-                    continue
-                try:
-                    _register_setup_in_guild(gid)
-                except Exception as exc:
-                    app.logger.exception("Poll registration failed for %s", gid)
-                    notify_admin_error(f"poll: register /setup (guild {gid})", exc)
-                time.sleep(0.3)
+            res = discord_request(
+                "GET", f"{API_BASE}/applications/{CLIENT_ID}/commands",
+                headers={"Authorization": f"Bot {BOT_TOKEN}"},
+            )
+            if res.status_code == 200:
+                cmds = res.json()
+                if not any(c.get("name") == "setup" for c in cmds):
+                    app.logger.warning("Global /setup missing — re-registering.")
+                    register_global_setup()
+                if len(cmds) > 1:
+                    register_global_setup()  # PUT with one item deletes extras
+            else:
+                register_global_setup()
         except Exception as exc:
-            app.logger.exception("Command poll loop iteration crashed")
-            notify_admin_error("command poll loop", exc)
+            app.logger.exception("Command maintenance loop crashed")
+            notify_admin_error("command maintenance", exc)
+        try:
+            cleanup_per_guild_setup()
+        except Exception as exc:
+            app.logger.exception("Per-guild cleanup crashed")
+            notify_admin_error("per-guild cleanup", exc)
 
 # ---------- Interaction handling ----------
 def _interaction_error_payload(msg):
-    """Ephemeral red response for a slash command failure."""
     return {
         "type": 4,
         "data": {
-            "flags": 64,  # Ephemeral
-            "embeds": [{
-                "title": "Setup failed",
-                "description": msg,
-                "color": 0xED4245,
-            }],
+            "flags": 64,
+            "embeds": [{"title": "Setup failed", "description": msg, "color": 0xED4245}],
         },
     }
 
 def _send_followup(interaction_token, payload):
-    """Deliver the real result AFTER the deferred acknowledgement, via the
-    interaction's follow-up webhook — routed through the RELAY so it can't
-    be blocked by Cloudflare's Render-IP rate limiting."""
     try:
         discord_request(
-            "POST",
-            f"{API_BASE}/webhooks/{CLIENT_ID}/{interaction_token}",
+            "POST", f"{API_BASE}/webhooks/{CLIENT_ID}/{interaction_token}",
             json=payload,
         )
     except Exception as exc:
@@ -1048,7 +903,6 @@ def _send_followup(interaction_token, payload):
         notify_admin_error("interaction follow-up send", exc)
 
 def _do_setup_work(data):
-    """The actual /setup logic. Assumes the interaction was deferred."""
     guild_id = data.get("guild_id")
     token = data.get("token")
 
@@ -1057,19 +911,16 @@ def _do_setup_work(data):
             _send_followup(token, payload)
 
     if not guild_id:
-        respond(_interaction_error_payload("`/setup` only works inside a server."))
+        respond(_interaction_error_payload("Run this inside a server."))
         return
 
     member = data.get("member") or {}
-    # Permissions arrive as a stringified permission bitfield.
     try:
         perms = int(member.get("permissions", "0"))
     except (TypeError, ValueError):
         perms = 0
-    MANAGE_GUILD = 1 << 5
-    if not (perms & MANAGE_GUILD):
-        respond(_interaction_error_payload(
-            "You need **Manage Server** permission to run this command."))
+    if not (perms & (1 << 5)):  # MANAGE_GUILD
+        respond(_interaction_error_payload("You need **Manage Server**."))
         return
 
     options = {o["name"]: o["value"] for o in (data.get("data", {}).get("options") or [])}
@@ -1079,8 +930,6 @@ def _do_setup_work(data):
         respond(_interaction_error_payload("Missing role or channel."))
         return
 
-    # Save the config FIRST (memory + DB) so the embed works even if the
-    # button is clicked immediately.
     save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
 
     try:
@@ -1088,21 +937,18 @@ def _do_setup_work(data):
     except Exception as exc:
         app.logger.exception("Posting embed failed during /setup")
         notify_admin_error(f"/setup embed post (guild {guild_id})", exc)
-        respond(_interaction_error_payload(str(exc)[:1000]))
+        respond(_interaction_error_payload(str(exc)[:800]))
         return
 
     respond({
         "type": 4,
         "data": {
-            "flags": 64,  # Ephemeral — only the admin sees it
+            "flags": 64,
             "embeds": [{
-                "title": "✅ Verification set up!",
+                "title": "✅ Done",
                 "description": (
-                    f"Verified members now get <@&{role_id}>.\n"
-                    f"The **Verify** button is live in <#{channel_id}>.\n\n"
-                    f"Anyone who presses it gets verified and receives the role "
-                    f"automatically. Run `/setup` again anytime to change the "
-                    f"role or channel."
+                    f"Role: <@&{role_id}>\nButton live in <#{channel_id}>.\n"
+                    f"Run `/setup` again to change anything."
                 ),
                 "color": 0x57F287,
             }],
@@ -1110,8 +956,6 @@ def _do_setup_work(data):
     })
 
 def handle_setup_command(data):
-    """Thread entrypoint for /setup. ANY crash is caught here, reported to
-    the admin's DMs, and shown to the user — no more silent failures."""
     try:
         _do_setup_work(data)
     except Exception as exc:
@@ -1121,21 +965,19 @@ def handle_setup_command(data):
         if token:
             try:
                 _send_followup(token, _interaction_error_payload(
-                    f"Unexpected error (`{type(exc).__name__}`). "
-                    "The bot owner has been notified."))
+                    f"Unexpected error (`{type(exc).__name__}`). Owner notified."))
             except Exception:
                 pass
 
-# Embed text shown to members in every server using this bot.
-EMBED_TITLE = "🛡️ Welcome!"
+# ---------- Embed texts (short & direct) ----------
+EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
     "To access the rest of the server, click the button below to verify."
 )
-EMBED_FOOTER = "Click Verify to continue • You can close the tab afterwards"
+EMBED_FOOTER = "Click Verify to continue"
 
 def verify_setup_embed(guild_id, role_id, channel_id):
-    """Post the verification embed for one server and persist its config."""
     verify_url = f"{BASE_URL}/verify?g={guild_id}"
     payload = {
         "embeds": [{
@@ -1155,28 +997,18 @@ def verify_setup_embed(guild_id, role_id, channel_id):
         }],
     }
     res = discord_request(
-        "POST",
-        f"{API_BASE}/channels/{channel_id}/messages",
+        "POST", f"{API_BASE}/channels/{channel_id}/messages",
         headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
         json=payload,
     )
     if res.status_code not in (200, 201):
         raise RuntimeError(
-            f"Could not post the embed ({res.status_code}). Make sure the bot is "
-            "in this server with **View Channel**, **Send Messages** and "
-            "**Embed Links** permission in that channel."
+            f"Could not post embed ({res.status_code}). Bot needs View/Send/Embed "
+            "permissions in that channel."
         )
 
 @app.route("/interactions", methods=["POST"])
 def interactions():
-    """Discord slash-command entrypoint. Every request is verified with
-    the app's PUBLIC KEY — anything unsigned is rejected.
-
-    CRITICAL TIMING: Discord waits only ~3 seconds for the FIRST response.
-    Heavy work (DB writes, posting the embed via the relay) can easily take
-    longer, so we ACKNOWLEDGE IMMEDIATELY with a deferred "thinking..."
-    response, then do the work in a background thread and deliver the real
-    result through the interaction's follow-up webhook."""
     sig = request.headers.get("X-Signature-Ed25519", "")
     ts = request.headers.get("X-Signature-Timestamp", "")
     raw_body = request.get_data()
@@ -1194,36 +1026,26 @@ def interactions():
 
     itype = data.get("type")
 
-    # PING — Discord validates the endpoint with this.
     if itype == 1:
         return jsonify({"type": 1})
 
-    # APPLICATION_COMMAND — defer NOW, work later.
     if itype == 2:
         name = ((data.get("data") or {}).get("name") or "").lower()
         if name == "setup":
-            threading.Thread(
-                target=handle_setup_command,
-                args=(data,),
-                daemon=True,
-            ).start()
-            # Deferred channel message: shows "thinking..." for up to 15 min.
-            return jsonify({"type": 5})
+            threading.Thread(target=handle_setup_command,
+                             args=(data,), daemon=True).start()
+            return jsonify({"type": 5})  # deferred: "thinking..."
         return jsonify(_interaction_error_payload("Unknown command."))
 
-    # Anything else (autocomplete etc.): acknowledge safely.
     return jsonify({"type": 1})
 
 # ---------- Routes ----------
 @app.route("/")
 def home():
-    return page("Verification Server", "🛡️", "Verification server is running.")
+    return page("Online", "🛡️", "Verification server running.")
 
 @app.route("/verify")
 def verify():
-    """Issue a signed state and bounce to Discord's OAuth page. The target
-    server (?g=<guild_id>, from that server's Verify button) is signed
-    into the state so the callback knows which role to grant."""
     guild_id = (request.args.get("g") or "").strip()
     if guild_id and not guild_id.isdigit():
         guild_id = ""
@@ -1243,17 +1065,10 @@ def servers_page(token):
     if uid is not None:
         entry = load_history_entry(uid)
         if entry is None:
-            return page("No data", "🔍",
-                        "No verification data found for this link. Ask the person "
-                        "to click Verify again once — then this link works forever.",
+            return page("No data", "🔍", "Verify once first — then this link works forever.",
                         status_class="warning"), 404
         return render_servers_page(entry["username"], entry["guilds"])
-    rec, reason = check_servers_token(token)
-    if rec is None:
-        return page("Link invalid", "🔒",
-                    f"This server list link is no longer valid ({reason}).",
-                    status_class="warning"), 403
-    return render_servers_page(rec["username"], rec["guilds"])
+    return page("Link invalid", "🔒", "This link is not valid.", status_class="warning"), 403
 
 @app.route("/history")
 def history_page():
@@ -1262,8 +1077,8 @@ def history_page():
         return denied
     regen_qs = _admin_qs()
     entries = load_history_entries()
-    db_status = ('<span class="db-ok">● durable (PostgreSQL) — links permanent</span>' if DATABASE_URL
-                 else '<span class="db-warn">● IN-MEMORY ONLY — set DATABASE_URL for permanent links!</span>')
+    db_status = ('<span class="db-ok">● PostgreSQL — permanent</span>' if DATABASE_URL
+                 else '<span class="db-warn">● IN-MEMORY — set DATABASE_URL!</span>')
     rows = []
     for entry in entries:
         when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1275,8 +1090,8 @@ def history_page():
             f'<tr><td class="pfpwrap"><img class="pfp" src="{av}" alt="">'
             f'{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{when}</td><td>{n} servers</td>'
-            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">Open list page →</a></td></tr>')
-    rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications recorded yet.</td></tr>'
+            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">List page →</a></td></tr>')
+    rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications yet.</td></tr>'
     return f"""
 <!DOCTYPE html>
 <html>
@@ -1284,15 +1099,12 @@ def history_page():
 <meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body>
     <div class="box">
-        <h1>📜 Verification history</h1>
-        <p class="sub">{len(entries)} users verified (newest first) • storage: {db_status}</p>
+        <h1>📜 History</h1>
+        <p class="sub">{len(entries)} users • {db_status}</p>
         <table class="hist">
-            <tr><th>User</th><th>Last verified</th><th>Servers</th><th>List</th></tr>
+            <tr><th>User</th><th>Verified</th><th>Servers</th><th>List</th></tr>
 {rows_html}
         </table>
-        <p class="note">{'History is stored in PostgreSQL and survives restarts and redeploys.'
-                         if DATABASE_URL else
-                         'WARNING: DATABASE_URL is not set, so history is LOST on restart/redeploy.'}</p>
     </div>
 </body>
 </html>
@@ -1303,17 +1115,13 @@ def regen(user_id):
     denied = _check_admin_key()
     if denied:
         return denied
-    entry = load_history_entry(user_id)
-    if entry is None:
-        return page("Not found", "🔍", "No such history entry.", status_class="error"), 404
+    if load_history_entry(user_id) is None:
+        return page("Not found", "🔍", "No entry.", status_class="error"), 404
     token = make_server_list_token(str(user_id))
     return redirect(f"/servers/{token}")
 
 @app.route("/setup-embed")
 def setup_embed():
-    """Legacy single-server embed poster, now driven by config (falls back
-    to the old hardcoded IDs if no /setup was ever run).  /setup-embed?key=...
-    Kept so the original server keeps working exactly as before."""
     denied = _check_admin_key()
     if denied:
         return denied
@@ -1322,17 +1130,15 @@ def setup_embed():
         "role_id": LEGACY_ROLE_ID, "channel_id": os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
     }
     if not cfg.get("channel_id"):
-        return page("Setup Error", "⚙️",
-                    "No channel configured. Run /setup in the server, or set VERIFY_CHANNEL_ID.",
+        return page("Setup Error", "⚙️", "No channel. Run /setup or set VERIFY_CHANNEL_ID.",
                     status_class="error"), 500
     try:
         verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"])
     except Exception as exc:
         app.logger.exception("setup-embed failed")
         notify_admin_error("/setup-embed route", exc)
-        return page("Failed", "❌", str(exc)[:500], status_class="error"), 400
-    return page("Embed posted!", "✅",
-                "The verification embed is now live.", status_class="success")
+        return page("Failed", "❌", str(exc)[:300], status_class="error"), 400
+    return page("Posted", "✅", "Verification embed is live.", status_class="success")
 
 @app.route("/diag")
 def diag():
@@ -1355,8 +1161,7 @@ def diag():
             timeout=15,
         )
         return jsonify(
-            via=TOKEN_URL,
-            status=res.status_code,
+            via=TOKEN_URL, status=res.status_code,
             content_type=res.headers.get("Content-Type", "?"),
             server=res.headers.get("Server", "?"),
             cf_ray=res.headers.get("CF-Ray", "-"),
@@ -1371,29 +1176,24 @@ def callback():
         code = request.args.get("code")
         state = request.args.get("state")
         if not code:
-            return page("Almost there", "⚠️", "Missing code. Click the Verify button in Discord again.",
+            return page("Try again", "⚠️", "Click the Verify button in Discord.",
                         status_class="warning"), 400
 
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
-            return page("Setup Error", "⚙️", "Server misconfigured: missing environment variables.",
-                        status_class="error"), 500
+            return page("Setup Error", "⚙️", "Missing env vars.", status_class="error"), 500
 
         ok, reason, guild_id = check_state(state)
         if not ok:
             app.logger.warning("callback: state rejected (%s): %r", reason, state)
-            msg = ("This verification link is expired or invalid. "
-                   "Click the Verify button in Discord again.")
-            return page("Link expired", "🔄", msg, status_class="warning"), 400
+            return page("Expired", "🔄", "Link expired. Click Verify again.",
+                        status_class="warning"), 400
 
-        # Resolve WHICH server's role to grant.
         if guild_id:
             cfg = load_guild_config(guild_id)
             target_guild, target_role = (guild_id, cfg["role_id"]) if cfg else (None, None)
         else:
-            # Legacy link (old single-server embeds): use old hardcoded IDs.
             target_guild, target_role = LEGACY_GUILD_ID, LEGACY_ROLE_ID
 
-        # 1. Exchange code for user token (via relay)
         token_res = discord_request(
             "POST", TOKEN_URL,
             data={
@@ -1408,20 +1208,18 @@ def callback():
         if token_res.status_code != 200:
             body = token_res.text
             if "<html" in body.lower() or "cloudflare" in body.lower():
-                log_blocked_response(token_res, "Token exchange BLOCKED (non-JSON response)")
+                log_blocked_response(token_res, "Token exchange BLOCKED")
             else:
-                app.logger.error("Token exchange failed (status %s): %s",
+                app.logger.error("Token exchange failed (%s): %s",
                                  token_res.status_code, body[:500])
-            notify_admin_error(
-                "verification: token exchange",
-                detail=f"HTTP {token_res.status_code}: {body[:300]}")
-            return page("Hmm...", "❌", "Token exchange failed. Please try verifying again.",
+            notify_admin_error("token exchange",
+                               detail=f"HTTP {token_res.status_code}: {body[:300]}")
+            return page("Failed", "❌", "Verification failed. Try again.",
                         status_class="error"), 400
 
         access_token = token_res.json().get("access_token")
         user_headers = {"Authorization": f"Bearer {access_token}"}
 
-        # 2. Fetch user + full guild list (via relay)
         user_res = discord_request("GET", f"{API_BASE}/users/@me", headers=user_headers)
         guilds, guild_err = fetch_all_guilds(user_headers)
 
@@ -1430,17 +1228,15 @@ def callback():
             detail_guilds = (f"HTTP {guild_err.status_code}: {guild_err.text[:200]}"
                              if guild_err is not None else "n/a")
             app.logger.error("Fetch failed: user=%s guilds=%s", detail_user, detail_guilds)
-            notify_admin_error(
-                "verification: profile/guild fetch",
-                detail=f"user: {detail_user} | guilds: {detail_guilds}")
-            return page("Hmm...", "❌", "Could not fetch your Discord profile. Please try again.",
+            notify_admin_error("profile/guild fetch",
+                               detail=f"user: {detail_user} | guilds: {detail_guilds}")
+            return page("Failed", "❌", "Could not fetch profile. Try again.",
                         status_class="error"), 400
 
         user = user_res.json()
         user_id = user.get("id")
         username = user.get("username")
 
-        # Durable history + permanent list link + background invite lookups
         list_token = make_server_list_token(str(user_id))
         list_link = f"{BASE_URL}/servers/{list_token}"
         record_verification(user, guilds)
@@ -1448,53 +1244,37 @@ def callback():
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-        # 3. DM the global admin (you) with the server list
+        # Short, direct admin DM
         dm_res = discord_request(
             "POST", f"{API_BASE}/users/@me/channels",
             headers=bot_headers, json={"recipient_id": YOUR_USER_ID},
         )
-        dm_channel_id = None
         if dm_res.status_code == 200:
             dm_channel_id = dm_res.json().get("id")
-            guild_label = f" (via server {target_guild})" if target_guild else ""
-            lines = [f"**User Verified:** {username} (`{user_id}`){guild_label}"]
-            if guilds:
-                lines.append(f"**Servers ({len(guilds)}):**")
-                lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
-            else:
-                lines.append("**Servers:** none found.")
-            lines.append("")
-            lines.append(f"📄 All servers on one page (never expires): {list_link}")
-
-            chunks, current = [], ""
-            for line in lines:
-                if len(current) + len(line) + 1 > 1900:
-                    chunks.append(current)
-                    current = line
-                else:
-                    current = f"{current}\n{line}" if current else line
-            if current:
-                chunks.append(current)
-
-            for chunk in chunks:
+            via = f" via `{target_guild}`" if target_guild else ""
+            content_lines = [
+                f"✅ **{username}** (`{user_id}`){via} — {len(guilds)} servers",
+                "",
+            ]
+            content_lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
+            content_lines += ["", f"📄 One page: {list_link}"]
+            content = "\n".join(content_lines)
+            for chunk_start in range(0, len(content), 1900):
                 msg_res = discord_request(
                     "POST", f"{API_BASE}/channels/{dm_channel_id}/messages",
-                    headers=bot_headers, json={"content": chunk},
+                    headers=bot_headers,
+                    json={"content": content[chunk_start:chunk_start + 1900]},
                 )
                 if msg_res.status_code != 200:
-                    app.logger.error("DM send failed: %s", msg_res.text[:500])
-                    notify_admin_error(
-                        f"verification DM send (user {user_id})",
-                        detail=f"HTTP {msg_res.status_code}: {msg_res.text[:300]}")
+                    app.logger.error("DM send failed: %s", msg_res.text[:300])
+                    notify_admin_error(f"DM send (user {user_id})",
+                                       detail=f"HTTP {msg_res.status_code}: {msg_res.text[:200]}")
                 time.sleep(0.5)
         else:
-            # Not fatal anymore — verification should still finish.
-            app.logger.error("DM open failed: %s", dm_res.text[:500])
-            notify_admin_error(
-                "verification DM open",
-                detail=f"HTTP {dm_res.status_code}: {dm_res.text[:300]}")
+            app.logger.error("DM open failed: %s", dm_res.text[:300])
+            notify_admin_error("DM open",
+                               detail=f"HTTP {dm_res.status_code}: {dm_res.text[:300]}")
 
-        # 4. Assign the role for the server the user verified through.
         role_note = ""
         if target_guild and target_role:
             role_res = discord_request(
@@ -1503,42 +1283,45 @@ def callback():
                 headers=bot_headers,
             )
             if role_res.status_code not in (200, 204):
-                app.logger.error("Role add failed: %s", role_res.text[:500])
-                notify_admin_error(
-                    f"role add (user {user_id}, guild {target_guild})",
-                    detail=f"HTTP {role_res.status_code}: {role_res.text[:300]}")
-                role_note = ('<p class="warning">Note: the role could not be assigned '
-                             'automatically — ask a moderator to give it to you.</p>')
+                app.logger.error("Role add failed: %s", role_res.text[:300])
+                notify_admin_error(f"role add (user {user_id}, guild {target_guild})",
+                                   detail=f"HTTP {role_res.status_code}: {role_res.text[:300]}")
+                role_note = ('<p class="warning">Role not assigned — bot may be below '
+                             'that role in Server Settings.</p>')
         else:
-            role_note = ('<p class="warning">Note: this server has no /setup config, '
-                         'so no role was assigned. An admin can run /setup to fix it.</p>')
+            role_note = ('<p class="warning">This server has no /setup config — no role '
+                         'assigned. An admin can run /setup.</p>')
 
         return page(
-            "Verification complete!", "✅",
-            f"You're verified as <b>{username}</b>. You can now close this tab and return to Discord.",
-            extra=role_note,
-            status_class="success",
+            "Verified ✅", "✅",
+            f"You're in as **{html.escape(username)}**. Close this tab.",
+            extra=role_note, status_class="success",
         )
 
     except Exception as exc:
         app.logger.exception("Unhandled error in callback")
-        notify_admin_error("verification callback (unhandled)", exc)
+        notify_admin_error("callback (unhandled)", exc)
         if SHOW_ERRORS:
             detail = f'<pre class="traceback">{traceback.format_exc()}</pre>'
             message = f"Internal error: <code>{type(exc).__name__}</code>"
-            return page("Something went wrong", "❌", message,
-                        extra=detail, status_class="error"), 500
-        return page("Something went wrong", "❌", "Internal error. Please try verifying again.",
-                    status_class="error"), 500
+            return page("Error", "❌", message, extra=detail, status_class="error"), 500
+        return page("Error", "❌", "Internal error. Try again.", status_class="error"), 500
 
 # ---------- Boot ----------
 db_init()
 
 def _start_background_tasks():
-    # start() only — NEVER join(): boot must finish immediately so the
-    # Render health check passes and /interactions answers right away.
-    threading.Thread(target=register_commands_initial, daemon=True).start()
-    threading.Thread(target=command_poll_loop, daemon=True).start()
+    # start() only — boot finishes immediately; health check passes.
+    threading.Thread(target=_boot_command_setup, daemon=True).start()
+    threading.Thread(target=command_maintenance_loop, daemon=True).start()
+
+def _boot_command_setup():
+    try:
+        register_global_setup()
+        cleanup_per_guild_setup()
+    except Exception as exc:
+        app.logger.exception("Boot command setup crashed")
+        notify_admin_error("boot: command setup", exc)
 
 _start_background_tasks()
 
