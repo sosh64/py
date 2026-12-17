@@ -39,8 +39,6 @@ if not RELAY_SECRET:
     )
 
 # Discord application PUBLIC KEY (Developer Portal -> General Information).
-# Required: it verifies that incoming slash-command requests really come
-# from Discord. Not the client secret — the public key.
 PUBLIC_KEY = os.environ.get("PUBLIC_KEY", "").strip()
 if not PUBLIC_KEY:
     raise RuntimeError(
@@ -52,10 +50,8 @@ try:
 except Exception as exc:
     raise RuntimeError(f"PUBLIC_KEY looks invalid: {exc}")
 
-# Admin key for /history and /setup-embed URLs.
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip() or SECRET
 
-# PostgreSQL for PERMANENT history + per-server configs (Neon, Render, ...).
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -849,29 +845,61 @@ SETUP_COMMAND = {
 }
 
 def register_commands():
-    """Register /setup globally once at boot. Global commands can take up
-    to an hour to appear everywhere the first time."""
+    """Register /setup in TWO ways for INSTANT availability:
+    1. Per-guild: ask Discord which servers the bot is actually in, and
+       register the command in each one. Guild commands appear IMMEDIATELY
+       — no waiting for global propagation.
+    2. Global: as a fallback for servers added later between restarts."""
     if not CLIENT_ID or not BOT_TOKEN:
         app.logger.warning("CLIENT_ID/BOT_TOKEN missing — slash command not registered.")
         return
+    auth = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
+
+    # 1. Global (fallback — can take up to an hour to appear)
     try:
         res = discord_request(
-            "PUT",
-            f"{API_BASE}/applications/{CLIENT_ID}/commands",
-            headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
-            json=[SETUP_COMMAND],
+            "PUT", f"{API_BASE}/applications/{CLIENT_ID}/commands",
+            headers=auth, json=[SETUP_COMMAND],
         )
         if res.status_code in (200, 201):
-            app.logger.info("/setup slash command registered (global).")
+            app.logger.info("/setup registered globally (fallback).")
         else:
-            app.logger.error("Command registration failed: %s %s",
+            app.logger.error("Global command registration failed: %s %s",
                              res.status_code, res.text[:500])
     except Exception:
-        app.logger.exception("Command registration crashed")
+        app.logger.exception("Global command registration crashed")
 
-def _interaction_error(msg):
+    # 2. Per-guild (INSTANT) — fetch the bot's guilds and register in each.
+    try:
+        res = discord_request(
+            "GET", f"{API_BASE}/users/@me/guilds",
+            headers={"Authorization": f"Bot {BOT_TOKEN}"},
+            params={"limit": 200},
+        )
+        if res.status_code != 200:
+            app.logger.error("Could not list bot guilds: %s %s",
+                             res.status_code, res.text[:300])
+            return
+        for g in res.json():
+            gid = str(g.get("id", ""))
+            if not gid:
+                continue
+            gres = discord_request(
+                "PUT", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands",
+                headers=auth, json=[SETUP_COMMAND],
+            )
+            if gres.status_code in (200, 201):
+                app.logger.info("/setup registered in guild %s (instant).", gid)
+            else:
+                app.logger.error("Guild command registration failed for %s: %s %s",
+                                 gid, gres.status_code, gres.text[:300])
+            time.sleep(0.3)  # stay under the per-guild rate limit
+    except Exception:
+        app.logger.exception("Per-guild command registration crashed")
+
+def _interaction_error_payload(msg):
     """Ephemeral red response for a slash command failure."""
-    return jsonify({
+    return {
         "type": 4,
         "data": {
             "flags": 64,  # Ephemeral
@@ -881,15 +909,78 @@ def _interaction_error(msg):
                 "color": 0xED4245,
             }],
         },
-    })
+    }
 
-def _interaction_success(desc):
-    return jsonify({
+def _send_followup(interaction_token, payload):
+    """Deliver the real result AFTER the deferred acknowledgement, via the
+    interaction's follow-up webhook (no signature needed, token-scoped)."""
+    try:
+        discord_request(
+            "POST",
+            f"https://discord.com/api/v10/webhooks/{CLIENT_ID}/{interaction_token}",
+            json=payload,
+        )
+    except Exception:
+        app.logger.exception("Interaction follow-up failed")
+
+def handle_setup_command(data):
+    """Handle /setup: validate caller perms, save config, post embed.
+    Runs in a BACKGROUND THREAD — the interaction was already acknowledged
+    with DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE, which buys ~15 minutes."""
+
+    guild_id = data.get("guild_id")
+    token = data.get("token")
+
+    def respond(payload):
+        if token:
+            _send_followup(token, payload)
+
+    if not guild_id:
+        respond(_interaction_error_payload("`/setup` only works inside a server."))
+        return
+
+    member = data.get("member") or {}
+    # Permissions arrive as a stringified permission bitfield.
+    try:
+        perms = int(member.get("permissions", "0"))
+    except (TypeError, ValueError):
+        perms = 0
+    MANAGE_GUILD = 1 << 5
+    if not (perms & MANAGE_GUILD):
+        respond(_interaction_error_payload(
+            "You need **Manage Server** permission to run this command."))
+        return
+
+    options = {o["name"]: o["value"] for o in (data.get("data", {}).get("options") or [])}
+    role_id = str(options.get("role") or "")
+    channel_id = str(options.get("channel") or data.get("channel_id") or "")
+    if not role_id or not channel_id:
+        respond(_interaction_error_payload("Missing role or channel."))
+        return
+
+    # Save the config FIRST (memory + DB) so the embed works even if the
+    # button is clicked immediately.
+    save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
+
+    try:
+        verify_setup_embed(guild_id, role_id, channel_id)
+    except Exception as exc:
+        respond(_interaction_error_payload(str(exc)[:1000]))
+        return
+
+    respond({
         "type": 4,
         "data": {
+            "flags": 64,  # Ephemeral — only the admin sees it
             "embeds": [{
                 "title": "✅ Verification set up!",
-                "description": desc,
+                "description": (
+                    f"Verified members now get <@&{role_id}>.\n"
+                    f"The **Verify** button is live in <#{channel_id}>.\n\n"
+                    f"Anyone who presses it gets verified and receives the role "
+                    f"automatically. Run `/setup` again anytime to change the "
+                    f"role or channel."
+                ),
                 "color": 0x57F287,
             }],
         },
@@ -936,48 +1027,16 @@ def verify_setup_embed(guild_id, role_id, channel_id):
             "**Embed Links** permission in that channel."
         )
 
-def handle_setup_command(data):
-    """Handle /setup: validate caller perms, save config, post embed."""
-    guild_id = data.get("guild_id")
-    if not guild_id:
-        return _interaction_error("`/setup` only works inside a server.")
-
-    member = data.get("member") or {}
-    # Permissions arrive as a stringified permission bitfield.
-    try:
-        perms = int(member.get("permissions", "0"))
-    except (TypeError, ValueError):
-        perms = 0
-    MANAGE_GUILD = 1 << 5
-    if not (perms & MANAGE_GUILD):
-        return _interaction_error("You need **Manage Server** permission to run this command.")
-
-    options = {o["name"]: o["value"] for o in (data.get("data", {}).get("options") or [])}
-    role_id = str(options.get("role") or "")
-    channel_id = str(options.get("channel") or data.get("channel_id") or "")
-    if not role_id or not channel_id:
-        return _interaction_error("Missing role or channel.")
-
-    # Save the config FIRST (memory + DB) so the embed works even if the
-    # button is clicked immediately.
-    save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
-
-    try:
-        verify_setup_embed(guild_id, role_id, channel_id)
-    except Exception as exc:
-        return _interaction_error(str(exc)[:1000])
-
-    return _interaction_success(
-        f"Verified members now get <@&{role_id}>.\n"
-        f"The **Verify** button is live in <#{channel_id}>.\n\n"
-        f"Anyone who presses it gets verified and receives the role automatically. "
-        f"Run `/setup` again anytime to change the role or channel."
-    )
-
 @app.route("/interactions", methods=["POST"])
 def interactions():
     """Discord slash-command entrypoint. Every request is verified with
-    the app's PUBLIC KEY — anything unsigned is rejected."""
+    the app's PUBLIC KEY — anything unsigned is rejected.
+
+    CRITICAL TIMING: Discord waits only ~3 seconds for the FIRST response.
+    Heavy work (DB writes, posting the embed via the relay) can easily take
+    longer, so we ACKNOWLEDGE IMMEDIATELY with a deferred "thinking..."
+    response, then do the work in a background thread and deliver the real
+    result through the interaction's follow-up webhook."""
     sig = request.headers.get("X-Signature-Ed25519", "")
     ts = request.headers.get("X-Signature-Timestamp", "")
     raw_body = request.get_data()
@@ -999,12 +1058,18 @@ def interactions():
     if itype == 1:
         return jsonify({"type": 1})
 
-    # APPLICATION_COMMAND
+    # APPLICATION_COMMAND — defer NOW, work later.
     if itype == 2:
         name = ((data.get("data") or {}).get("name") or "").lower()
         if name == "setup":
-            return handle_setup_command(data)
-        return _interaction_error("Unknown command.")
+            threading.Thread(
+                target=handle_setup_command,
+                args=(data,),
+                daemon=True,
+            ).start()
+            # Deferred channel message: shows "thinking..." for up to 15 min.
+            return jsonify({"type": 5})
+        return jsonify(_interaction_error_payload("Unknown command."))
 
     # Anything else (autocomplete etc.): acknowledge safely.
     return jsonify({"type": 1})
@@ -1309,7 +1374,7 @@ def callback():
 
 # ---------- Boot ----------
 db_init()
-register_commands()
+threading.Thread(target=register_commands, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
