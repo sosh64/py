@@ -816,7 +816,7 @@ def register_global_setup():
     )
     if res.status_code in (200, 201):
         names = [c.get("name") for c in res.json()]
-        app.logger.info("Global commands registered: %s", names)
+        app.logger.warning("Global commands registered: %s", names)
         return True
     app.logger.error("Global command registration failed: %s %s",
                      res.status_code, res.text[:300])
