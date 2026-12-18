@@ -123,7 +123,7 @@ def db_init():
     try:
         with db_connect() as conn, conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
-        app.logger.info("Database ready (PostgreSQL).")
+        app.logger.warning("Database ready (PostgreSQL).")
     except Exception:
         app.logger.exception("Could not initialise database — falling back to memory.")
         globals()["DATABASE_URL"] = ""
@@ -316,6 +316,7 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
     headers.setdefault("User-Agent", USER_AGENT)
     headers.setdefault("Accept", "application/json")
     if TOKEN_RELAY_URL:
+        # ALWAYS attach the relay secret — the worker rejects anything without it.
         headers.setdefault("X-Relay-Secret", RELAY_SECRET)
     kwargs["headers"] = headers
     for attempt in range(max_retries + 1):
@@ -418,6 +419,9 @@ _DDG_LINK_RE = re.compile(r'href="([^"]*uddg=[^"]+)"', re.IGNORECASE)
 def _norm_name(name):
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
 
+_STOP_WORDS = {"the", "official", "server", "servers", "discord", "community",
+               "club", "hub", "chat", "group", "team", "gaming", "games"}
+
 def _slug_candidates(name):
     norm = _norm_name(name)
     out = []
@@ -425,9 +429,12 @@ def _slug_candidates(name):
         out.append(norm)
         for w in re.findall(r"[a-zA-Z0-9]{3,}", name or ""):
             wl = w.lower()
-            if wl not in out and len(wl) >= 3:
-                out.append(wl)
-    return out[:4]
+            if wl in _STOP_WORDS or wl in out:
+                continue
+            out.append(wl)
+            if len(out) >= 2:
+                break
+    return out
 
 def _cache_get(gid):
     hit = LOOKUP_CACHE.get(gid)
@@ -468,9 +475,39 @@ def _cache_put(gid, kind, url):
         except Exception:
             app.logger.exception("invite_cache write failed for %s", gid)
 
+# Invite-check throttling: Discord rate-limits the /invites endpoint hard.
+# We check one invite at a time, slow, and back off globally on any 429.
+_INVITE_BACKOFF_UNTIL = 0.0
+_INVITE_BACKOFF_LOCK = threading.Lock()
+
+def _invite_backoff_wait():
+    while True:
+        with _INVITE_BACKOFF_LOCK:
+            remaining = _INVITE_BACKOFF_UNTIL - time.time()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 5))
+
+def _invite_backoff_set(seconds):
+    global _INVITE_BACKOFF_UNTIL
+    with _INVITE_BACKOFF_LOCK:
+        _INVITE_BACKOFF_UNTIL = max(_INVITE_BACKOFF_UNTIL, time.time() + seconds)
+
 def validate_invite(code, expected_gid):
+    _invite_backoff_wait()
     try:
-        res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}", timeout=10)
+        # max_retries=0: a 429 here means the whole worker IP is limited,
+        # so retrying 3 more times just makes it worse. Pause instead.
+        res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}",
+                              timeout=10, max_retries=0)
+        time.sleep(1.0)  # keep invite checks slow — Discord limits this hard
+        if res.status_code == 429:
+            try:
+                wait = float(res.json().get("retry_after", 30))
+            except (ValueError, AttributeError):
+                wait = 30.0
+            _invite_backoff_set(max(wait, 60.0))  # pause all invite lookups 60s
+            return None
         if res.status_code == 200:
             try:
                 gid = (res.json().get("guild") or {}).get("id")
@@ -641,7 +678,7 @@ def _spawn_invite_lookups(guilds):
                     notify_admin_error(f"invite lookup (guild {gid})", exc)
                     kind, url = _fallback_search(g)
                 _cache_put(gid, kind, url)
-                time.sleep(0.4 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
+                time.sleep(1.5 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
         finally:
             _widget_thread_guard.discard(key)
 
@@ -792,10 +829,6 @@ def render_servers_page(username, guilds):
 """
 
 # ---------- GLOBAL slash command registration ----------
-# GLOBAL command: survives kicks, re-invites and redeploys — appears in every
-# server the bot is in with no per-server registration step. Discord only
-# propagates a brand-new global command slowly the FIRST time; afterwards
-# updates are instant and the command never disappears.
 SETUP_COMMAND = {
     "name": "setup",
     "description": "Set up verification for this server",
@@ -825,8 +858,7 @@ def register_global_setup():
     return False
 
 def cleanup_per_guild_setup():
-    """Old versions registered /setup per-guild — that caused duplicates and
-    vanished commands. Delete every per-guild copy everywhere."""
+    """Old versions registered /setup per-guild — delete every copy."""
     res = discord_request(
         "GET", f"{API_BASE}/users/@me/guilds",
         headers={"Authorization": f"Bot {BOT_TOKEN}"},
@@ -855,8 +887,7 @@ def cleanup_per_guild_setup():
             time.sleep(0.3)
 
 def command_maintenance_loop():
-    """Slow housekeeping: every 10 min ensure the global /setup exists and
-    clean any per-guild leftovers (e.g. from old versions). Cheap and safe."""
+    """Every 10 min ensure the global /setup exists and clean leftovers."""
     while True:
         time.sleep(600)
         try:
@@ -870,7 +901,7 @@ def command_maintenance_loop():
                     app.logger.warning("Global /setup missing — re-registering.")
                     register_global_setup()
                 if len(cmds) > 1:
-                    register_global_setup()  # PUT with one item deletes extras
+                    register_global_setup()
             else:
                 register_global_setup()
         except Exception as exc:
@@ -969,7 +1000,7 @@ def handle_setup_command(data):
             except Exception:
                 pass
 
-# ---------- Embed texts (short & direct) ----------
+# ---------- Embed ----------
 EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
@@ -1235,11 +1266,16 @@ def callback():
             body = token_res.text
             if "<html" in body.lower() or "cloudflare" in body.lower():
                 log_blocked_response(token_res, "Token exchange BLOCKED")
+                notify_admin_error("token exchange",
+                                   detail=f"HTTP {token_res.status_code}: {body[:300]}")
+            elif "invalid_grant" in body:
+                # Stale code from an old/reloaded tab — harmless, no DM.
+                app.logger.warning("Stale OAuth code used (invalid_grant) — ignoring.")
             else:
                 app.logger.error("Token exchange failed (%s): %s",
                                  token_res.status_code, body[:500])
-            notify_admin_error("token exchange",
-                               detail=f"HTTP {token_res.status_code}: {body[:300]}")
+                notify_admin_error("token exchange",
+                                   detail=f"HTTP {token_res.status_code}: {body[:300]}")
             return page("Failed", "❌", "Verification failed. Try again.",
                         status_class="error"), 400
 
@@ -1336,11 +1372,6 @@ def callback():
 # ---------- Boot ----------
 db_init()
 
-def _start_background_tasks():
-    # start() only — boot finishes immediately; health check passes.
-    threading.Thread(target=_boot_command_setup, daemon=True).start()
-    threading.Thread(target=command_maintenance_loop, daemon=True).start()
-
 def _boot_command_setup():
     try:
         register_global_setup()
@@ -1348,6 +1379,10 @@ def _boot_command_setup():
     except Exception as exc:
         app.logger.exception("Boot command setup crashed")
         notify_admin_error("boot: command setup", exc)
+
+def _start_background_tasks():
+    threading.Thread(target=_boot_command_setup, daemon=True).start()
+    threading.Thread(target=command_maintenance_loop, daemon=True).start()
 
 _start_background_tasks()
 
