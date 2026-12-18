@@ -1140,6 +1140,32 @@ def setup_embed():
         return page("Failed", "❌", str(exc)[:300], status_class="error"), 400
     return page("Posted", "✅", "Verification embed is live.", status_class="success")
 
+@app.route("/cmdcheck")
+def cmdcheck():
+    denied = _check_admin_key()
+    if denied:
+        return denied
+    bot_headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    out = {}
+    g = discord_request("GET", f"{API_BASE}/applications/{CLIENT_ID}/commands", headers=bot_headers)
+    out["global_status"] = g.status_code
+    try:
+        out["global"] = [c.get("name") for c in g.json()]
+    except Exception:
+        out["global_body"] = g.text[:300]
+    gr = discord_request("GET", f"{API_BASE}/users/@me/guilds", headers=bot_headers, params={"limit": 200})
+    out["guilds_status"] = gr.status_code
+    per = {}
+    try:
+        for guild in gr.json()[:20]:
+            gid = guild.get("id")
+            r = discord_request("GET", f"{API_BASE}/applications/{CLIENT_ID}/guilds/{gid}/commands", headers=bot_headers)
+            per[gid] = [c.get("name") for c in r.json()] if r.status_code == 200 else r.status_code
+    except Exception as exc:
+        per["err"] = str(exc)
+    out["per_guild"] = per
+    return jsonify(out)
+
 @app.route("/diag")
 def diag():
     try:
