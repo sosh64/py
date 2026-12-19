@@ -79,19 +79,16 @@ STATE_MAX_AGE = 600
 MAX_429_WAIT = 25
 CACHE_TTL = 24 * 3600
 LOOKUP_CAP = 300
-DISBOARD_DELAY = 1.0
-SCRAPER_DELAY = 1.2
 ERR_NOTIFY_COOLDOWN = 900
 KEEPALIVE_SECONDS = 600  # 10 minutes — under Render's 15-min idle sleep
 
-# Invite lookup concurrency: 4 workers, but all invite API calls are
-# globally paced to one every 0.4s so Discord never rate-limits us.
+# Lookup tuning. Invite checks are the scarce resource: they share one
+# pacing slot and are SKIPPED (never waited on) during a rate-limit cooldown.
 PARALLEL_LOOKUP_WORKERS = 4
 LOOKUP_WORKER_DELAY = 0.3
-INVITE_REQUEST_SPACING = 0.4
-MAX_VANITY_GUESSES = 2
-MAX_WEBSEARCH_CODES = 4
-MAX_DISBOARD_CODES = 2
+INVITE_REQUEST_SPACING = 0.8
+INVITE_COOLDOWN_ON_429 = 120.0
+WEB_TIMEOUT = 6
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -328,6 +325,7 @@ def discord_request(method, url, *, max_retries=3, **kwargs):
         # ALWAYS attach the relay secret — the worker rejects anything without it.
         headers.setdefault("X-Relay-Secret", RELAY_SECRET)
     kwargs["headers"] = headers
+    res = None
     for attempt in range(max_retries + 1):
         try:
             res = req.request(method, url, **kwargs)
@@ -415,7 +413,7 @@ def notify_admin_error(context, exc=None, detail=""):
     except Exception:
         app.logger.exception("notify_admin_error itself failed (swallowed)")
 
-# ---------- Invite lookup (all validated against guild ID) ----------
+# ---------- Invite lookup (every hit validated against the guild ID) ----------
 _INVITE_RE = re.compile(
     r"(?:https?://)?(?:discord(?:app)?\.com/invite|discord\.gg)/([A-Za-z0-9\-_]{2,})",
     re.IGNORECASE,
@@ -441,9 +439,9 @@ def _slug_candidates(name):
             if wl in _STOP_WORDS or wl in out:
                 continue
             out.append(wl)
-            if len(out) >= MAX_VANITY_GUESSES:
+            if len(out) >= 2:
                 break
-    return out[:MAX_VANITY_GUESSES]
+    return out[:2]
 
 def _cache_get_many(gids):
     """One DB query for all guilds instead of one connection per guild."""
@@ -494,25 +492,21 @@ def _cache_put(gid, kind, url):
         except Exception:
             app.logger.exception("invite_cache write failed for %s", gid)
 
-# Global pacing: all invite API checks share one slot every INVITE_REQUEST_SPACING
-# seconds, so parallel workers never burst into Discord's rate limiter.
-_INVITE_BACKOFF_UNTIL = 0.0
-_INVITE_BACKOFF_LOCK = threading.Lock()
+# Invite checks are paced globally. During a 429 cooldown they are SKIPPED
+# immediately — a worker never sleeps waiting for the cool-down to end.
+_INVITE_COOLDOWN_UNTIL = 0.0
+_INVITE_COOLDOWN_LOCK = threading.Lock()
 _INVITE_PACE_LOCK = threading.Lock()
 _INVITE_NEXT_AT = [0.0]
 
-def _invite_backoff_wait():
-    while True:
-        with _INVITE_BACKOFF_LOCK:
-            remaining = _INVITE_BACKOFF_UNTIL - time.time()
-        if remaining <= 0:
-            return
-        time.sleep(min(remaining, 5))
+def _invite_allowed():
+    with _INVITE_COOLDOWN_LOCK:
+        return time.time() >= _INVITE_COOLDOWN_UNTIL
 
-def _invite_backoff_set(seconds):
-    global _INVITE_BACKOFF_UNTIL
-    with _INVITE_BACKOFF_LOCK:
-        _INVITE_BACKOFF_UNTIL = max(_INVITE_BACKOFF_UNTIL, time.time() + seconds)
+def _invite_cooldown_set(seconds):
+    global _INVITE_COOLDOWN_UNTIL
+    with _INVITE_COOLDOWN_LOCK:
+        _INVITE_COOLDOWN_UNTIL = max(_INVITE_COOLDOWN_UNTIL, time.time() + seconds)
 
 def _pace_invite():
     while True:
@@ -522,22 +516,19 @@ def _pace_invite():
                 _INVITE_NEXT_AT[0] = now + INVITE_REQUEST_SPACING
                 return
             wait = _INVITE_NEXT_AT[0] - now
-        time.sleep(min(wait, 2.0))
+        time.sleep(min(wait, 0.5))
 
 def validate_invite(code, expected_gid):
-    _invite_backoff_wait()
+    if not _invite_allowed():
+        return None
     _pace_invite()
     try:
         # max_retries=0: a 429 here means the whole worker IP is limited,
-        # so retrying 3 more times just makes it worse. Pause instead.
+        # so retrying just makes it worse. Set a cooldown and move on.
         res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}",
-                              timeout=10, max_retries=0)
+                              timeout=8, max_retries=0)
         if res.status_code == 429:
-            try:
-                wait = float(res.json().get("retry_after", 30))
-            except (ValueError, AttributeError):
-                wait = 30.0
-            _invite_backoff_set(max(wait, 60.0))  # pause all invite lookups 60s
+            _invite_cooldown_set(INVITE_COOLDOWN_ON_429)
             return None
         if res.status_code == 200:
             try:
@@ -556,7 +547,7 @@ def _strategy_widget(guild):
         return None
     res = discord_request(
         "GET", f"{API_BASE}/guilds/{gid}/widget.json",
-        headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=10,
+        headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=8,
     )
     if res.status_code == 200:
         try:
@@ -571,10 +562,14 @@ def _strategy_widget(guild):
 
 def _strategy_vanity(guild):
     gid = str(guild.get("id", ""))
+    if not _invite_allowed():
+        return None
     for slug in _slug_candidates(guild.get("name")):
         url = validate_invite(slug, gid)
         if url:
             return ("invite", url)
+        if not _invite_allowed():
+            break
     return None
 
 def _strategy_websearch(guild):
@@ -588,7 +583,7 @@ def _strategy_websearch(guild):
             "https://html.duckduckgo.com/html/",
             params={"q": f'"{name}" discord.gg invite'},
             headers={"User-Agent": BROWSER_UA},
-            timeout=12,
+            timeout=WEB_TIMEOUT,
         )
         if res.status_code != 200 or "<html" not in res.text.lower():
             return None
@@ -612,7 +607,7 @@ def _strategy_websearch(guild):
                 codes.append(im.group(1))
             if len(codes) >= 8:
                 break
-        for code in codes[:MAX_WEBSEARCH_CODES]:
+        for code in codes[:3]:
             url = validate_invite(code, gid)
             if url:
                 return ("invite", url)
@@ -633,7 +628,7 @@ def _strategy_disboard(guild):
             "https://disboard.org/servers",
             params={"keyword": name},
             headers={"User-Agent": BROWSER_UA, "Accept-Language": "en"},
-            timeout=12,
+            timeout=WEB_TIMEOUT,
         )
         if res.status_code != 200 or "<html" not in res.text.lower():
             return None
@@ -651,11 +646,12 @@ def _strategy_disboard(guild):
             return None
         listing_url = f"https://disboard.org{chosen}"
         res2 = req.get(listing_url, headers={"User-Agent": BROWSER_UA,
-                                             "Accept-Language": "en"}, timeout=12)
+                                             "Accept-Language": "en"},
+                       timeout=WEB_TIMEOUT)
         if res2.status_code == 200:
             checked = 0
             for m in _INVITE_RE.finditer(res2.text):
-                if checked >= MAX_DISBOARD_CODES:
+                if checked >= 2:
                     break
                 checked += 1
                 url = validate_invite(m.group(1), gid)
@@ -688,38 +684,57 @@ def _lookup_one(guild):
         return hit
     return _fallback_search(guild)
 
-# ---------- Parallel lookup workers ----------
+# ---------- Lookup workers (self-healing, never block) ----------
 _LOOKUP_QUEUE = None
+_LOOKUP_WORKERS = []
 _LOOKUP_QUEUE_LOCK = threading.Lock()
 _LOOKUP_INFLIGHT = set()
 _LOOKUP_INFLIGHT_LOCK = threading.Lock()
+_LOOKUP_LAST_PROGRESS = time.time()
+_LOOKUP_DONE_COUNT = 0
 
 def _lookup_worker(q):
+    global _LOOKUP_LAST_PROGRESS, _LOOKUP_DONE_COUNT
     while True:
-        g = q.get()
-        gid = str(g.get("id", ""))
+        g = None
+        gid = ""
         try:
+            g = q.get()
+            gid = str(g.get("id", ""))
             try:
                 kind, url = _lookup_one(g)
             except Exception as exc:
                 app.logger.exception("Invite lookup failed for guild %s", gid)
                 notify_admin_error(f"invite lookup (guild {gid})", exc)
-                kind, url = _fallback_search(g)
+                kind, url = _fallback_search(g or {})
             _cache_put(gid, kind, url)
+        except Exception:
+            app.logger.exception("Lookup worker loop error (continuing)")
         finally:
-            with _LOOKUP_INFLIGHT_LOCK:
-                _LOOKUP_INFLIGHT.discard(gid)
-            q.task_done()
+            if gid:
+                with _LOOKUP_INFLIGHT_LOCK:
+                    _LOOKUP_INFLIGHT.discard(gid)
+            _LOOKUP_LAST_PROGRESS = time.time()
+            _LOOKUP_DONE_COUNT += 1
+            try:
+                q.task_done()
+            except Exception:
+                pass
             time.sleep(LOOKUP_WORKER_DELAY)
 
 def _ensure_lookup_workers():
-    global _LOOKUP_QUEUE
+    global _LOOKUP_QUEUE, _LOOKUP_WORKERS
     with _LOOKUP_QUEUE_LOCK:
         if _LOOKUP_QUEUE is None:
             _LOOKUP_QUEUE = queue.Queue()
-            for _ in range(PARALLEL_LOOKUP_WORKERS):
-                threading.Thread(target=_lookup_worker, args=(_LOOKUP_QUEUE,),
-                                 daemon=True).start()
+            _LOOKUP_WORKERS = []
+        alive = [t for t in _LOOKUP_WORKERS if t.is_alive()]
+        while len(alive) < PARALLEL_LOOKUP_WORKERS:
+            t = threading.Thread(target=_lookup_worker, args=(_LOOKUP_QUEUE,),
+                                 daemon=True)
+            t.start()
+            alive.append(t)
+        _LOOKUP_WORKERS = alive
     return _LOOKUP_QUEUE
 
 def _spawn_invite_lookups(guilds):
@@ -829,13 +844,23 @@ def render_servers_page(username, guilds):
     gids = [str(g.get("id", "")) for g in guilds]
     hits = _cache_get_many(gids)
     _spawn_invite_lookups(guilds)
+
     items = []
-    pending = 0
-    for g in guilds:
+    checking = 0
+    for g, gid in zip(guilds, gids):
         name = html.escape(g.get("name", "Unknown"))
-        gid = str(g.get("id", ""))
         hit = hits.get(gid)
-        kind, url = hit if hit else ("pending", None)
+        with _LOOKUP_INFLIGHT_LOCK:
+            busy = gid in _LOOKUP_INFLIGHT
+        if hit:
+            kind, url = hit
+        else:
+            # Never show a dead "CHECKING" row: an actionable search link is
+            # shown immediately and upgrades to INVITE/LISTING when found.
+            kind, url = _fallback_search(g)
+            if busy:
+                checking += 1
+
         if kind == "invite":
             inv = html.escape(url, quote=True)
             items.append(
@@ -850,20 +875,20 @@ def render_servers_page(username, guilds):
                 f'rel="noopener noreferrer">{name}</a></span>'
                 f'<span class="badge listing">LISTING</span>'
                 f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open →</a></li>')
-        elif kind == "search":
-            lnk = html.escape(url, quote=True)
-            items.append(
-                f'<li><span class="gname">{name}</span>'
-                f'<span class="badge search">SEARCH</span>'
-                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
         else:
-            pending += 1
+            lnk = html.escape(url, quote=True)
+            busy_badge = ('<span class="badge pending">SEARCHING…</span>'
+                          if busy else '')
             items.append(
                 f'<li><span class="gname">{name}</span>'
-                f'<span class="badge pending">CHECKING…</span></li>')
+                f'{busy_badge}<span class="badge search">SEARCH</span>'
+                f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
+
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
     safe_name = html.escape(username or "")
-    refresh_tag = '<meta http-equiv="refresh" content="25">' if pending else ""
+    refresh_tag = ""
+    if checking > 0 and (time.time() - _LOOKUP_LAST_PROGRESS) < 300:
+        refresh_tag = '<meta http-equiv="refresh" content="20">'
     return f"""
 <!DOCTYPE html>
 <html>
@@ -872,14 +897,14 @@ def render_servers_page(username, guilds):
 <body>
     <div class="box">
         <h1>🛡️ Servers for {safe_name}</h1>
-        <p class="sub">{len(guilds)} servers • {pending} still checking</p>
+        <p class="sub">{len(guilds)} servers • {checking} still being checked</p>
         <p class="legend"><span class="badge join">INVITE</span> join directly &nbsp;
            <span class="badge listing">LISTING</span> one more click &nbsp;
            <span class="badge search">SEARCH</span> find the invite</p>
         <ul class="servers">
 {list_html}
         </ul>
-        <p class="note">INVITE badges are verified against each server's ID. Page refreshes on its own while checking. This link never expires.</p>
+        <p class="note">INVITE badges are verified against each server's ID. This page upgrades on its own while checking finishes. The link never expires.</p>
     </div>
 </body>
 </html>
@@ -1254,6 +1279,28 @@ def cmdcheck():
     out["per_guild"] = per
     return jsonify(out)
 
+@app.route("/lookupstatus")
+def lookupstatus():
+    denied = _check_admin_key()
+    if denied:
+        return denied
+    with _LOOKUP_INFLIGHT_LOCK:
+        inflight = len(_LOOKUP_INFLIGHT)
+    workers = [{"alive": t.is_alive(), "name": t.name} for t in _LOOKUP_WORKERS]
+    return jsonify(
+        workers=workers,
+        worker_count=len(workers),
+        inflight=inflight,
+        done_since_boot=_LOOKUP_DONE_COUNT,
+        last_progress_seconds_ago=round(time.time() - _LOOKUP_LAST_PROGRESS, 1),
+        queue_size=(_LOOKUP_QUEUE.qsize() if _LOOKUP_QUEUE else 0),
+        invite_allowed=_invite_allowed(),
+        invite_cooldown_seconds=round(max(0.0, _INVITE_COOLDOWN_UNTIL - time.time()), 1),
+        memory_cache_entries=len(LOOKUP_CACHE),
+        database=bool(DATABASE_URL),
+        web_timeout=WEB_TIMEOUT,
+    )
+
 @app.route("/diag")
 def diag():
     try:
@@ -1451,6 +1498,7 @@ def _start_background_tasks():
     threading.Thread(target=_boot_command_setup, daemon=True).start()
     threading.Thread(target=command_maintenance_loop, daemon=True).start()
     threading.Thread(target=keepalive_loop, daemon=True).start()
+    _ensure_lookup_workers()  # start lookup threads at boot, not on first request
 
 _start_background_tasks()
 
