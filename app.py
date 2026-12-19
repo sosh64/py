@@ -5,6 +5,7 @@ import hmac
 import hashlib
 import html
 import json
+import queue
 import threading
 import traceback
 from datetime import datetime, timezone
@@ -77,11 +78,20 @@ req = requests.Session()
 STATE_MAX_AGE = 600
 MAX_429_WAIT = 25
 CACHE_TTL = 24 * 3600
-LOOKUP_CAP = 150
+LOOKUP_CAP = 300
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
 ERR_NOTIFY_COOLDOWN = 900
-KEEPALIVE_SECONDS = 700  # 14 minutes — under Render's 15-min idle sleep
+KEEPALIVE_SECONDS = 840  # 14 minutes — under Render's 15-min idle sleep
+
+# Invite lookup concurrency: 4 workers, but all invite API calls are
+# globally paced to one every 0.4s so Discord never rate-limits us.
+PARALLEL_LOOKUP_WORKERS = 4
+LOOKUP_WORKER_DELAY = 0.3
+INVITE_REQUEST_SPACING = 0.4
+MAX_VANITY_GUESSES = 2
+MAX_WEBSEARCH_CODES = 4
+MAX_DISBOARD_CODES = 2
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -271,8 +281,6 @@ def avatar_url(user):
     return "https://cdn.discordapp.com/embed/avatars/0.png"
 
 # ---------- Permanent server-list links ----------
-_widget_thread_guard = set()
-
 def make_server_list_token(user_id):
     sig = hmac.new(SECRET.encode(), f"permlist:{user_id}".encode(),
                    hashlib.sha256).hexdigest()
@@ -289,6 +297,22 @@ def parse_server_list_token(token):
     if not hmac.compare_digest(sig, expected):
         return None, "bad signature"
     return uid, None
+
+# ---------- Name flags (red warning for risky names) ----------
+_FLAG_WORDS = {
+    "nazi", "hitler", "swastika", "kkk", "nigger", "nigga", "faggot", "tranny",
+    "whore", "slut", "porn", "hentai", "nsfw", "rape", "rapist", "loli", "shota",
+    "kys", "dox", "swatting", "gore", "suicide", "selfharm", "pedo", "pedophile",
+    "incest", "bestiality", "cum", "milf", "bdsm", "fetish", "xxx",
+}
+_FLAG_RAW = ("18+", "18 +", "🔞", "nsfw", "porn", "sex chat", "sexchat", "onlyfans")
+
+def _is_flagged_name(name):
+    raw = (name or "").lower()
+    if any(t in raw for t in _FLAG_RAW):
+        return True
+    norm = re.sub(r"[^a-z0-9]+", "", raw)
+    return any(w in norm for w in _FLAG_WORDS)
 
 # ---------- Request helpers ----------
 def _429_wait_seconds(res):
@@ -433,9 +457,9 @@ def _slug_candidates(name):
             if wl in _STOP_WORDS or wl in out:
                 continue
             out.append(wl)
-            if len(out) >= 2:
+            if len(out) >= MAX_VANITY_GUESSES:
                 break
-    return out
+    return out[:MAX_VANITY_GUESSES]
 
 def _cache_get_many(gids):
     """One DB query for all guilds instead of one connection per guild."""
@@ -486,33 +510,12 @@ def _cache_put(gid, kind, url):
         except Exception:
             app.logger.exception("invite_cache write failed for %s", gid)
 
-def _cache_put_many(items):
-    """Batch-write several invite lookups with one connection."""
-    if not items:
-        return
-    now = time.time()
-    for gid, kind, url in items:
-        LOOKUP_CACHE[gid] = (now, kind, url)
-    if DATABASE_URL:
-        try:
-            with db_connect() as conn, conn.cursor() as cur:
-                for gid, kind, url in items:
-                    cur.execute(
-                        """
-                        INSERT INTO invite_cache (gid, kind, url, checked_at)
-                        VALUES (%s, %s, %s, now())
-                        ON CONFLICT (gid) DO UPDATE SET
-                            kind = EXCLUDED.kind,
-                            url = EXCLUDED.url,
-                            checked_at = now()
-                        """,
-                        (gid, kind, url),
-                    )
-        except Exception:
-            app.logger.exception("invite_cache bulk write failed")
-
+# Global pacing: all invite API checks share one slot every INVITE_REQUEST_SPACING
+# seconds, so parallel workers never burst into Discord's rate limiter.
 _INVITE_BACKOFF_UNTIL = 0.0
 _INVITE_BACKOFF_LOCK = threading.Lock()
+_INVITE_PACE_LOCK = threading.Lock()
+_INVITE_NEXT_AT = [0.0]
 
 def _invite_backoff_wait():
     while True:
@@ -527,14 +530,24 @@ def _invite_backoff_set(seconds):
     with _INVITE_BACKOFF_LOCK:
         _INVITE_BACKOFF_UNTIL = max(_INVITE_BACKOFF_UNTIL, time.time() + seconds)
 
+def _pace_invite():
+    while True:
+        with _INVITE_PACE_LOCK:
+            now = time.time()
+            if now >= _INVITE_NEXT_AT[0]:
+                _INVITE_NEXT_AT[0] = now + INVITE_REQUEST_SPACING
+                return
+            wait = _INVITE_NEXT_AT[0] - now
+        time.sleep(min(wait, 2.0))
+
 def validate_invite(code, expected_gid):
     _invite_backoff_wait()
+    _pace_invite()
     try:
         # max_retries=0: a 429 here means the whole worker IP is limited,
         # so retrying 3 more times just makes it worse. Pause instead.
         res = discord_request("GET", f"{API_BASE}/invites/{quote_plus(code)}",
                               timeout=10, max_retries=0)
-        time.sleep(1.0)  # keep invite checks slow — Discord limits this hard
         if res.status_code == 429:
             try:
                 wait = float(res.json().get("retry_after", 30))
@@ -615,7 +628,7 @@ def _strategy_websearch(guild):
                 codes.append(im.group(1))
             if len(codes) >= 8:
                 break
-        for code in codes[:8]:
+        for code in codes[:MAX_WEBSEARCH_CODES]:
             url = validate_invite(code, gid)
             if url:
                 return ("invite", url)
@@ -656,7 +669,11 @@ def _strategy_disboard(guild):
         res2 = req.get(listing_url, headers={"User-Agent": BROWSER_UA,
                                              "Accept-Language": "en"}, timeout=12)
         if res2.status_code == 200:
+            checked = 0
             for m in _INVITE_RE.finditer(res2.text):
+                if checked >= MAX_DISBOARD_CODES:
+                    break
+                checked += 1
                 url = validate_invite(m.group(1), gid)
                 if url:
                     return ("invite", url)
@@ -673,7 +690,6 @@ def _fallback_search(guild):
     return ("search", f"https://duckduckgo.com/?q={quote_plus(q)}")
 
 def _lookup_one(guild):
-    gid = str(guild.get("id", ""))
     hit = _strategy_widget(guild)
     if hit:
         return hit
@@ -688,40 +704,58 @@ def _lookup_one(guild):
         return hit
     return _fallback_search(guild)
 
+# ---------- Parallel lookup workers ----------
+_LOOKUP_QUEUE = None
+_LOOKUP_QUEUE_LOCK = threading.Lock()
+_LOOKUP_INFLIGHT = set()
+_LOOKUP_INFLIGHT_LOCK = threading.Lock()
+
+def _lookup_worker(q):
+    while True:
+        g = q.get()
+        gid = str(g.get("id", ""))
+        try:
+            try:
+                kind, url = _lookup_one(g)
+            except Exception as exc:
+                app.logger.exception("Invite lookup failed for guild %s", gid)
+                notify_admin_error(f"invite lookup (guild {gid})", exc)
+                kind, url = _fallback_search(g)
+            _cache_put(gid, kind, url)
+        finally:
+            with _LOOKUP_INFLIGHT_LOCK:
+                _LOOKUP_INFLIGHT.discard(gid)
+            q.task_done()
+            time.sleep(LOOKUP_WORKER_DELAY)
+
+def _ensure_lookup_workers():
+    global _LOOKUP_QUEUE
+    with _LOOKUP_QUEUE_LOCK:
+        if _LOOKUP_QUEUE is None:
+            _LOOKUP_QUEUE = queue.Queue()
+            for _ in range(PARALLEL_LOOKUP_WORKERS):
+                threading.Thread(target=_lookup_worker, args=(_LOOKUP_QUEUE,),
+                                 daemon=True).start()
+    return _LOOKUP_QUEUE
+
 def _spawn_invite_lookups(guilds):
     capped = (guilds or [])[:LOOKUP_CAP]
     gids = [str(g.get("id", "")) for g in capped]
     hits = _cache_get_many(gids)
-    todo = [g for g, gid in zip(capped, gids) if gid and gid not in hits]
+    todo = []
+    for g, gid in zip(capped, gids):
+        if not gid or gid in hits:
+            continue
+        with _LOOKUP_INFLIGHT_LOCK:
+            if gid in _LOOKUP_INFLIGHT:
+                continue
+            _LOOKUP_INFLIGHT.add(gid)
+        todo.append(g)
     if not todo:
         return False
-    key = tuple(str(g.get("id")) for g in todo)
-    if key in _widget_thread_guard:
-        return True
-    _widget_thread_guard.add(key)
-
-    def worker():
-        pending = []
-        try:
-            for g in todo:
-                gid = str(g.get("id", ""))
-                try:
-                    kind, url = _lookup_one(g)
-                except Exception as exc:
-                    app.logger.exception("Invite lookup failed for guild %s", gid)
-                    notify_admin_error(f"invite lookup (guild {gid})", exc)
-                    kind, url = _fallback_search(g)
-                pending.append((gid, kind, url))
-                if len(pending) >= 5:
-                    _cache_put_many(pending)
-                    pending = []
-                time.sleep(1.5 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
-        finally:
-            if pending:
-                _cache_put_many(pending)
-            _widget_thread_guard.discard(key)
-
-    threading.Thread(target=worker, daemon=True).start()
+    q = _ensure_lookup_workers()
+    for g in todo:
+        q.put(g)
     return True
 
 # ---------- Page styles ----------
@@ -755,11 +789,14 @@ LIST_PAGE_STYLE = """
     ul.servers .gname { color: #fff; font-weight: 600; flex: 1; }
     ul.servers .gname a { color: #6d4aff; text-decoration: none; }
     ul.servers .gname a:hover { text-decoration: underline; }
+    ul.servers .gname.flag { color: #ed4245; }
+    ul.servers .gname.flag a { color: #ed4245; }
     .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
     .badge.join { background: #2d6a37; color: #a7f3b5; }
     .badge.listing { background: #3a2d6a; color: #c9b8f5; }
     .badge.search { background: #1f3a4a; color: #a0cbe8; }
     .badge.pending { background: #4a431f; color: #e8d48b; }
+    .badge.flag { background: #5a1f22; color: #ff9a9d; }
     .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
     .joinlink:hover { text-decoration: underline; }
     .note { color: #72767d; font-size: 12px; margin-top: 16px; line-height: 1.5; }
@@ -808,56 +845,64 @@ def _admin_qs():
     return urlencode({"key": ADMIN_KEY})
 
 def render_servers_page(username, guilds):
-    hits = _cache_get_many([str(g.get("id", "")) for g in guilds])
+    gids = [str(g.get("id", "")) for g in guilds]
+    hits = _cache_get_many(gids)
     _spawn_invite_lookups(guilds)
     items = []
+    pending = 0
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
+        flagged = _is_flagged_name(g.get("name", ""))
+        gclass = "gname flag" if flagged else "gname"
+        flag_badge = '<span class="badge flag" title="Risky name">⚠</span>' if flagged else ""
         hit = hits.get(gid)
         kind, url = hit if hit else ("pending", None)
         if kind == "invite":
             inv = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="gname"><a href="{inv}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>'
+                f'<li><span class="{gclass}"><a href="{inv}" target="_blank" '
+                f'rel="noopener noreferrer">{name}</a></span>{flag_badge}'
                 f'<span class="badge join">INVITE</span>'
                 f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>')
         elif kind == "listing":
             lnk = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="gname"><a href="{lnk}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>'
+                f'<li><span class="{gclass}"><a href="{lnk}" target="_blank" '
+                f'rel="noopener noreferrer">{name}</a></span>{flag_badge}'
                 f'<span class="badge listing">LISTING</span>'
                 f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open →</a></li>')
         elif kind == "search":
             lnk = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="gname">{name}</span>'
+                f'<li><span class="{gclass}">{name}</span>{flag_badge}'
                 f'<span class="badge search">SEARCH</span>'
                 f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
         else:
+            pending += 1
             items.append(
-                f'<li><span class="gname">{name}</span>'
+                f'<li><span class="{gclass}">{name}</span>{flag_badge}'
                 f'<span class="badge pending">CHECKING…</span></li>')
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
     safe_name = html.escape(username or "")
+    refresh_tag = '<meta http-equiv="refresh" content="25">' if pending else ""
     return f"""
 <!DOCTYPE html>
 <html>
 <head><title>Servers — {safe_name}</title>{LIST_PAGE_STYLE}
-<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<meta name="viewport" content="width=device-width, initial-scale=1">{refresh_tag}</head>
 <body>
     <div class="box">
         <h1>🛡️ Servers for {safe_name}</h1>
-        <p class="sub">{len(guilds)} servers • invites refresh on reload</p>
+        <p class="sub">{len(guilds)} servers • {pending} still checking</p>
         <p class="legend"><span class="badge join">INVITE</span> join directly &nbsp;
            <span class="badge listing">LISTING</span> one more click &nbsp;
-           <span class="badge search">SEARCH</span> find the invite</p>
+           <span class="badge search">SEARCH</span> find the invite &nbsp;
+           <span class="badge flag">⚠</span> flagged name</p>
         <ul class="servers">
 {list_html}
         </ul>
-        <p class="note">INVITE badges are verified against each server's ID. This link never expires.</p>
+        <p class="note">INVITE badges are verified against each server's ID. Page refreshes on its own while checking. This link never expires.</p>
     </div>
 </body>
 </html>
