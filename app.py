@@ -436,25 +436,35 @@ def _slug_candidates(name):
                 break
     return out
 
-def _cache_get(gid):
-    hit = LOOKUP_CACHE.get(gid)
-    if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1], hit[2]
-    if DATABASE_URL:
+def _cache_get_many(gids):
+    """One DB query for all guilds instead of one connection per guild."""
+    now = time.time()
+    out = {}
+    missing = []
+    for gid in gids:
+        if not gid:
+            continue
+        hit = LOOKUP_CACHE.get(gid)
+        if hit and now - hit[0] < CACHE_TTL:
+            out[gid] = (hit[1], hit[2])
+        else:
+            missing.append(gid)
+    if missing and DATABASE_URL:
         try:
             with db_connect() as conn, conn.cursor() as cur:
                 cur.execute(
-                    "SELECT extract(epoch FROM checked_at), kind, url "
-                    "FROM invite_cache WHERE gid = %s",
-                    (gid,),
+                    "SELECT gid, kind, url, extract(epoch from checked_at) "
+                    "FROM invite_cache WHERE gid = ANY(%s)",
+                    (missing,),
                 )
-                row = cur.fetchone()
-                if row and time.time() - float(row[0]) < CACHE_TTL:
-                    LOOKUP_CACHE[gid] = (float(row[0]), row[1], row[2])
-                    return row[1], row[2]
+                for gid, kind, url, ts in cur.fetchall():
+                    ts = float(ts)
+                    LOOKUP_CACHE[gid] = (ts, kind, url)
+                    if now - ts < CACHE_TTL:
+                        out[gid] = (kind, url)
         except Exception:
-            app.logger.exception("invite_cache read failed for %s", gid)
-    return None
+            app.logger.exception("invite_cache bulk read failed")
+    return out
 
 def _cache_put(gid, kind, url):
     LOOKUP_CACHE[gid] = (time.time(), kind, url)
@@ -475,8 +485,31 @@ def _cache_put(gid, kind, url):
         except Exception:
             app.logger.exception("invite_cache write failed for %s", gid)
 
-# Invite-check throttling: Discord rate-limits the /invites endpoint hard.
-# We check one invite at a time, slow, and back off globally on any 429.
+def _cache_put_many(items):
+    """Batch-write several invite lookups with one connection."""
+    if not items:
+        return
+    now = time.time()
+    for gid, kind, url in items:
+        LOOKUP_CACHE[gid] = (now, kind, url)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                for gid, kind, url in items:
+                    cur.execute(
+                        """
+                        INSERT INTO invite_cache (gid, kind, url, checked_at)
+                        VALUES (%s, %s, %s, now())
+                        ON CONFLICT (gid) DO UPDATE SET
+                            kind = EXCLUDED.kind,
+                            url = EXCLUDED.url,
+                            checked_at = now()
+                        """,
+                        (gid, kind, url),
+                    )
+        except Exception:
+            app.logger.exception("invite_cache bulk write failed")
+
 _INVITE_BACKOFF_UNTIL = 0.0
 _INVITE_BACKOFF_LOCK = threading.Lock()
 
@@ -655,11 +688,10 @@ def _lookup_one(guild):
     return _fallback_search(guild)
 
 def _spawn_invite_lookups(guilds):
-    todo = []
-    for g in guilds[:LOOKUP_CAP]:
-        gid = str(g.get("id", ""))
-        if gid and _cache_get(gid) is None:
-            todo.append(g)
+    capped = (guilds or [])[:LOOKUP_CAP]
+    gids = [str(g.get("id", "")) for g in capped]
+    hits = _cache_get_many(gids)
+    todo = [g for g, gid in zip(capped, gids) if gid and gid not in hits]
     if not todo:
         return False
     key = tuple(str(g.get("id")) for g in todo)
@@ -668,6 +700,7 @@ def _spawn_invite_lookups(guilds):
     _widget_thread_guard.add(key)
 
     def worker():
+        pending = []
         try:
             for g in todo:
                 gid = str(g.get("id", ""))
@@ -677,9 +710,14 @@ def _spawn_invite_lookups(guilds):
                     app.logger.exception("Invite lookup failed for guild %s", gid)
                     notify_admin_error(f"invite lookup (guild {gid})", exc)
                     kind, url = _fallback_search(g)
-                _cache_put(gid, kind, url)
+                pending.append((gid, kind, url))
+                if len(pending) >= 5:
+                    _cache_put_many(pending)
+                    pending = []
                 time.sleep(1.5 if kind == "invite" else max(DISBOARD_DELAY, SCRAPER_DELAY))
         finally:
+            if pending:
+                _cache_put_many(pending)
             _widget_thread_guard.discard(key)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -769,16 +807,15 @@ def _admin_qs():
     return urlencode({"key": ADMIN_KEY})
 
 def render_servers_page(username, guilds):
+    hits = _cache_get_many([str(g.get("id", "")) for g in guilds])
     _spawn_invite_lookups(guilds)
     items = []
-    counts = {"invite": 0, "listing": 0, "search": 0, "pending": 0}
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
-        hit = _cache_get(gid)
+        hit = hits.get(gid)
         kind, url = hit if hit else ("pending", None)
         if kind == "invite":
-            counts["invite"] += 1
             inv = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname"><a href="{inv}" target="_blank" '
@@ -786,7 +823,6 @@ def render_servers_page(username, guilds):
                 f'<span class="badge join">INVITE</span>'
                 f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>')
         elif kind == "listing":
-            counts["listing"] += 1
             lnk = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname"><a href="{lnk}" target="_blank" '
@@ -794,14 +830,12 @@ def render_servers_page(username, guilds):
                 f'<span class="badge listing">LISTING</span>'
                 f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open →</a></li>')
         elif kind == "search":
-            counts["search"] += 1
             lnk = html.escape(url, quote=True)
             items.append(
                 f'<li><span class="gname">{name}</span>'
                 f'<span class="badge search">SEARCH</span>'
                 f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
         else:
-            counts["pending"] += 1
             items.append(
                 f'<li><span class="gname">{name}</span>'
                 f'<span class="badge pending">CHECKING…</span></li>')
