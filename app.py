@@ -81,7 +81,7 @@ LOOKUP_CAP = 150
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
 ERR_NOTIFY_COOLDOWN = 900
-KEEPALIVE_SECONDS = 840  # 14 minutes — under Render's 15-min idle sleep
+KEEPALIVE_SECONDS = 700  # 14 minutes — under Render's 15-min idle sleep
 
 USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
