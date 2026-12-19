@@ -82,7 +82,7 @@ LOOKUP_CAP = 300
 DISBOARD_DELAY = 1.0
 SCRAPER_DELAY = 1.2
 ERR_NOTIFY_COOLDOWN = 900
-KEEPALIVE_SECONDS = 840  # 14 minutes — under Render's 15-min idle sleep
+KEEPALIVE_SECONDS = 600  # 10 minutes — under Render's 15-min idle sleep
 
 # Invite lookup concurrency: 4 workers, but all invite API calls are
 # globally paced to one every 0.4s so Discord never rate-limits us.
@@ -297,22 +297,6 @@ def parse_server_list_token(token):
     if not hmac.compare_digest(sig, expected):
         return None, "bad signature"
     return uid, None
-
-# ---------- Name flags (red warning for risky names) ----------
-_FLAG_WORDS = {
-    "nazi", "hitler", "swastika", "kkk", "nigger", "nigga", "faggot", "tranny",
-    "whore", "slut", "porn", "hentai", "nsfw", "rape", "rapist", "loli", "shota",
-    "kys", "dox", "swatting", "gore", "suicide", "selfharm", "pedo", "pedophile",
-    "incest", "bestiality", "cum", "milf", "bdsm", "fetish", "xxx",
-}
-_FLAG_RAW = ("18+", "18 +", "🔞", "nsfw", "porn", "sex chat", "sexchat", "onlyfans")
-
-def _is_flagged_name(name):
-    raw = (name or "").lower()
-    if any(t in raw for t in _FLAG_RAW):
-        return True
-    norm = re.sub(r"[^a-z0-9]+", "", raw)
-    return any(w in norm for w in _FLAG_WORDS)
 
 # ---------- Request helpers ----------
 def _429_wait_seconds(res):
@@ -789,14 +773,11 @@ LIST_PAGE_STYLE = """
     ul.servers .gname { color: #fff; font-weight: 600; flex: 1; }
     ul.servers .gname a { color: #6d4aff; text-decoration: none; }
     ul.servers .gname a:hover { text-decoration: underline; }
-    ul.servers .gname.flag { color: #ed4245; }
-    ul.servers .gname.flag a { color: #ed4245; }
     .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; white-space: nowrap; }
     .badge.join { background: #2d6a37; color: #a7f3b5; }
     .badge.listing { background: #3a2d6a; color: #c9b8f5; }
     .badge.search { background: #1f3a4a; color: #a0cbe8; }
     .badge.pending { background: #4a431f; color: #e8d48b; }
-    .badge.flag { background: #5a1f22; color: #ff9a9d; }
     .joinlink { color: #57f287; font-weight: 700; text-decoration: none; font-size: 14px; }
     .joinlink:hover { text-decoration: underline; }
     .note { color: #72767d; font-size: 12px; margin-top: 16px; line-height: 1.5; }
@@ -853,35 +834,32 @@ def render_servers_page(username, guilds):
     for g in guilds:
         name = html.escape(g.get("name", "Unknown"))
         gid = str(g.get("id", ""))
-        flagged = _is_flagged_name(g.get("name", ""))
-        gclass = "gname flag" if flagged else "gname"
-        flag_badge = '<span class="badge flag" title="Risky name">⚠</span>' if flagged else ""
         hit = hits.get(gid)
         kind, url = hit if hit else ("pending", None)
         if kind == "invite":
             inv = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="{gclass}"><a href="{inv}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>{flag_badge}'
+                f'<li><span class="gname"><a href="{inv}" target="_blank" '
+                f'rel="noopener noreferrer">{name}</a></span>'
                 f'<span class="badge join">INVITE</span>'
                 f'<a class="joinlink" href="{inv}" target="_blank" rel="noopener noreferrer">Join →</a></li>')
         elif kind == "listing":
             lnk = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="{gclass}"><a href="{lnk}" target="_blank" '
-                f'rel="noopener noreferrer">{name}</a></span>{flag_badge}'
+                f'<li><span class="gname"><a href="{lnk}" target="_blank" '
+                f'rel="noopener noreferrer">{name}</a></span>'
                 f'<span class="badge listing">LISTING</span>'
                 f'<a class="joinlink" style="color:#c9b8f5" href="{lnk}" target="_blank" rel="noopener noreferrer">Open →</a></li>')
         elif kind == "search":
             lnk = html.escape(url, quote=True)
             items.append(
-                f'<li><span class="{gclass}">{name}</span>{flag_badge}'
+                f'<li><span class="gname">{name}</span>'
                 f'<span class="badge search">SEARCH</span>'
                 f'<a class="joinlink" style="color:#a0cbe8" href="{lnk}" target="_blank" rel="noopener noreferrer">Find →</a></li>')
         else:
             pending += 1
             items.append(
-                f'<li><span class="{gclass}">{name}</span>{flag_badge}'
+                f'<li><span class="gname">{name}</span>'
                 f'<span class="badge pending">CHECKING…</span></li>')
     list_html = "\n".join(items) if items else "<li>No servers found.</li>"
     safe_name = html.escape(username or "")
@@ -897,8 +875,7 @@ def render_servers_page(username, guilds):
         <p class="sub">{len(guilds)} servers • {pending} still checking</p>
         <p class="legend"><span class="badge join">INVITE</span> join directly &nbsp;
            <span class="badge listing">LISTING</span> one more click &nbsp;
-           <span class="badge search">SEARCH</span> find the invite &nbsp;
-           <span class="badge flag">⚠</span> flagged name</p>
+           <span class="badge search">SEARCH</span> find the invite</p>
         <ul class="servers">
 {list_html}
         </ul>
@@ -1461,7 +1438,7 @@ def _boot_command_setup():
         notify_admin_error("boot: command setup", exc)
 
 def keepalive_loop():
-    """Ping our own public URL every 14 min so Render's free tier never sleeps."""
+    """Ping our own public URL every 10 min so Render's free tier never sleeps."""
     time.sleep(60)  # let boot finish first
     while True:
         try:
