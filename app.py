@@ -203,7 +203,7 @@ def load_history_entries():
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT user_id, username, avatar, ip, "
+                    "SELECT user_id, username, avatar, "
                     "extract(epoch from verified_at) AS ts, guilds "
                     "FROM verification_history ORDER BY verified_at DESC"
                 )
@@ -212,7 +212,6 @@ def load_history_entries():
                     r["ts"] = float(r["ts"]) if r["ts"] is not None else 0.0
                     if isinstance(r.get("guilds"), str):
                         r["guilds"] = json.loads(r["guilds"])
-                    r["ip"] = r.get("ip") or ""
                 return rows
         except Exception:
             app.logger.exception("DB read failed — serving memory fallback")
@@ -861,7 +860,6 @@ _HISTORY_EXTRA_CSS = """
                           margin-right: 8px; background: #23272a; }
     .pfpwrap { white-space: nowrap; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
-    .ip { font-family: monospace; font-size: 13px; color: #c9c9cf; }
     .db-ok { color: #57f287; font-size: 13px; } .db-warn { color: #faa61a; font-size: 13px; }
 """
 HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
@@ -1261,14 +1259,13 @@ def history_page():
         name = html.escape(entry["username"] or "?")
         uid = html.escape(str(entry["user_id"] or "?"))
         av = html.escape(entry.get("avatar") or "", quote=True)
-        ip_txt = html.escape(entry.get("ip") or "—")
         n = len(entry["guilds"])
         rows.append(
             f'<tr><td class="pfpwrap"><img class="pfp" src="{av}" alt="">'
             f'{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{when}</td><td>{n} servers</td>'
-            f'<td class="ip">{ip_txt}</td>'
-            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">List page →</a></td></tr>')
+            f'<td><a class="open" href="/regen/{uid}?{regen_qs}">List page →</a></td>'
+            f'<td><a class="open" href="/ip/{uid}?{regen_qs}">IP →</a></td></tr>')
     rows_html = "\n".join(rows) or '<tr><td colspan="5">No verifications yet.</td></tr>'
     return f"""
 <!DOCTYPE html>
@@ -1280,13 +1277,63 @@ def history_page():
         <h1>📜 History</h1>
         <p class="sub">{len(entries)} users • {db_status}</p>
         <table class="hist">
-            <tr><th>User</th><th>Verified</th><th>Servers</th><th>IP</th><th>List</th></tr>
+            <tr><th>User</th><th>Verified</th><th>Servers</th><th>List</th><th>IP</th></tr>
 {rows_html}
         </table>
     </div>
 </body>
 </html>
 """
+
+@app.route("/ip/<user_id>")
+def ip_page(user_id):
+    denied = _check_admin_key()
+    if denied:
+        return denied
+    entry = load_history_entry(user_id)
+    if entry is None:
+        return page("Not found", "🔍", "No entry.", status_class="error"), 404
+    name = html.escape(entry.get("username") or "?")
+    uid = html.escape(str(entry.get("user_id") or "?"))
+    when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    ip_val = entry.get("ip") or ""
+    if ip_val:
+        ip_line = f'<p class="ip-big">{html.escape(ip_val, quote=True)}</p>'
+    else:
+        ip_line = ('<p class="warning">No IP stored for this user — it may have been '
+                   f'purged after {IP_RETENTION_DAYS} days, or they verified before '
+                   'IP logging was added.</p>')
+    extra = (
+        f'<p class="sub">Checked {html.escape(when)}</p>'
+        f'{ip_line}'
+        f'<p class="note">IPs are cleared {IP_RETENTION_DAYS} days after the last '
+        'verification. This page is admin-only.</p>'
+    )
+    PAGE_IP_EXTRA = """
+    <style>
+        .ip-big { font-family: monospace; font-size: 28px; color: #fff;
+                  letter-spacing: 1px; margin: 18px 0; }
+        .sub { color: #b9bbbe; font-size: 14px; }
+        .note { color: #72767d; font-size: 12px; margin-top: 16px; line-height: 1.5; }
+        .warning { color: #faa61a; }
+    </style>
+"""
+    html_out = f"""
+<!DOCTYPE html>
+<html>
+<head><title>IP — {name}</title>{PAGE_STYLE}{PAGE_IP_EXTRA}
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body>
+    <div class="box">
+        <div class="emoji">🌐</div>
+        <h1>IP</h1>
+        <p class="success">{name} <span class="meta">({uid})</span></p>
+        {extra}
+    </div>
+</body>
+</html>
+"""
+    return html_out
 
 @app.route("/regen/<user_id>")
 def regen(user_id):
