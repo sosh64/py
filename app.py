@@ -5,6 +5,7 @@ import hmac
 import hashlib
 import html
 import json
+import base64
 import queue
 import threading
 import traceback
@@ -82,6 +83,9 @@ LOOKUP_CAP = 300
 ERR_NOTIFY_COOLDOWN = 900
 KEEPALIVE_SECONDS = 600  # 10 minutes — under Render's 15-min idle sleep
 
+# How long a stored IP is kept before it is cleared by purge_old_ips().
+IP_RETENTION_DAYS = 90
+
 # Lookup tuning. Invite checks are the scarce resource: they share one
 # pacing slot and are SKIPPED (never waited on) during a rate-limit cooldown.
 PARALLEL_LOOKUP_WORKERS = 4
@@ -104,8 +108,12 @@ CREATE TABLE IF NOT EXISTS verification_history (
     username  TEXT NOT NULL,
     avatar    TEXT,
     verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    guilds    JSONB NOT NULL DEFAULT '[]'
+    guilds    JSONB NOT NULL DEFAULT '[]',
+    ip        TEXT,
+    ip_checked_at TIMESTAMPTZ
 );
+ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip TEXT;
+ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip_checked_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS invite_cache (
     gid        TEXT PRIMARY KEY,
     kind       TEXT NOT NULL,
@@ -136,7 +144,25 @@ def db_init():
         app.logger.exception("Could not initialise database — falling back to memory.")
         globals()["DATABASE_URL"] = ""
 
-def record_verification(user, guilds):
+# ---------- Client IP helpers ----------
+def client_ip():
+    """Real client IP behind Render's proxy."""
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return fwd or (request.remote_addr or "")
+
+def _b64e(value):
+    return base64.urlsafe_b64encode((value or "").encode()).decode().rstrip("=")
+
+def _b64d(value):
+    if not value:
+        return ""
+    pad = "=" * (-len(value) % 4)
+    try:
+        return base64.urlsafe_b64decode(value + pad).decode(errors="replace")
+    except Exception:
+        return ""
+
+def record_verification(user, guilds, ip=""):
     uid = str(user.get("id", ""))
     if not uid:
         return
@@ -147,22 +173,29 @@ def record_verification(user, guilds):
                 cur.execute(
                     """
                     INSERT INTO verification_history
-                        (user_id, username, avatar, verified_at, guilds)
-                    VALUES (%s, %s, %s, now(), %s)
+                        (user_id, username, avatar, verified_at, guilds,
+                         ip, ip_checked_at)
+                    VALUES (%s, %s, %s, now(), %s, %s, now())
                     ON CONFLICT (user_id) DO UPDATE SET
                         username = EXCLUDED.username,
                         avatar = EXCLUDED.avatar,
                         verified_at = now(),
-                        guilds = EXCLUDED.guilds
+                        guilds = EXCLUDED.guilds,
+                        ip = COALESCE(EXCLUDED.ip, verification_history.ip),
+                        ip_checked_at = CASE
+                            WHEN EXCLUDED.ip IS NOT NULL THEN now()
+                            ELSE verification_history.ip_checked_at END
                     """,
-                    (uid, user.get("username"), avatar, json.dumps(guilds or [])),
+                    (uid, user.get("username"), avatar,
+                     json.dumps(guilds or []), ip or None),
                 )
             return
         except Exception:
             app.logger.exception("DB write failed for user %s", uid)
     _MEM_FALLBACK[uid] = {
         "ts": time.time(), "username": user.get("username"),
-        "user_id": user.get("id"), "avatar": avatar, "guilds": guilds or [],
+        "user_id": user.get("id"), "avatar": avatar,
+        "guilds": guilds or [], "ip": ip or "",
     }
 
 def load_history_entries():
@@ -170,7 +203,7 @@ def load_history_entries():
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT user_id, username, avatar, "
+                    "SELECT user_id, username, avatar, ip, "
                     "extract(epoch from verified_at) AS ts, guilds "
                     "FROM verification_history ORDER BY verified_at DESC"
                 )
@@ -179,6 +212,7 @@ def load_history_entries():
                     r["ts"] = float(r["ts"]) if r["ts"] is not None else 0.0
                     if isinstance(r.get("guilds"), str):
                         r["guilds"] = json.loads(r["guilds"])
+                    r["ip"] = r.get("ip") or ""
                 return rows
         except Exception:
             app.logger.exception("DB read failed — serving memory fallback")
@@ -189,7 +223,7 @@ def load_history_entry(user_id):
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT user_id, username, avatar, "
+                    "SELECT user_id, username, avatar, ip, "
                     "extract(epoch from verified_at) AS ts, guilds "
                     "FROM verification_history WHERE user_id = %s",
                     (str(user_id),),
@@ -200,10 +234,27 @@ def load_history_entry(user_id):
                 row["ts"] = float(row["ts"]) if row["ts"] is not None else 0.0
                 if isinstance(row.get("guilds"), str):
                     row["guilds"] = json.loads(row["guilds"])
+                row["ip"] = row.get("ip") or ""
                 return row
         except Exception:
             app.logger.exception("DB read failed for user %s", user_id)
     return _MEM_FALLBACK.get(str(user_id))
+
+def purge_old_ips():
+    """Clear stored IPs older than IP_RETENTION_DAYS."""
+    if not DATABASE_URL:
+        return
+    try:
+        with db_connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE verification_history "
+                "SET ip = NULL, ip_checked_at = NULL "
+                "WHERE ip IS NOT NULL "
+                "AND ip_checked_at < now() - (%s * interval '1 day')",
+                (IP_RETENTION_DAYS,),
+            )
+    except Exception:
+        app.logger.exception("IP purge failed")
 
 def save_guild_config(guild_id, role_id, channel_id, configured_by):
     if DATABASE_URL:
@@ -248,27 +299,27 @@ def load_guild_config(guild_id):
     return _MEM_GUILD_CONFIG.get(gid)
 
 # ---------- Signed state ----------
-def make_state(guild_id=""):
-    base = f"{int(time.time())}:{guild_id}"
+def make_state(guild_id="", ip=""):
+    base = f"{int(time.time())}:{guild_id}:{_b64e(ip)}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     return f"{base}:{sig}"
 
 def check_state(state):
-    if not state or state.count(":") != 2:
-        return False, "malformed", None
-    ts, gid, sig = state.split(":")
-    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}".encode(),
+    if not state or state.count(":") != 3:
+        return False, "malformed", None, ""
+    ts, gid, enc_ip, sig = state.split(":")
+    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}:{enc_ip}".encode(),
                         hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
-        return False, "bad signature", None
+        return False, "bad signature", None, ""
     try:
         age = time.time() - int(ts)
     except ValueError:
-        return False, "bad timestamp", None
+        return False, "bad timestamp", None, ""
     if age < 0 or age > STATE_MAX_AGE:
-        return False, f"expired ({age:.0f}s old)", None
+        return False, f"expired ({age:.0f}s old)", None, ""
     guild_id = gid if gid.isdigit() and gid != "0" else None
-    return True, "ok", guild_id
+    return True, "ok", guild_id, _b64d(enc_ip)
 
 def avatar_url(user):
     uid = user.get("id", "")
@@ -810,6 +861,7 @@ _HISTORY_EXTRA_CSS = """
                           margin-right: 8px; background: #23272a; }
     .pfpwrap { white-space: nowrap; }
     .meta { color: #72767d; font-size: 12px; font-family: monospace; }
+    .ip { font-family: monospace; font-size: 13px; color: #c9c9cf; }
     .db-ok { color: #57f287; font-size: 13px; } .db-warn { color: #faa61a; font-size: 13px; }
 """
 HISTORY_PAGE_STYLE = LIST_PAGE_STYLE.replace("</style>", _HISTORY_EXTRA_CSS + "</style>")
@@ -994,6 +1046,11 @@ def command_maintenance_loop():
         except Exception as exc:
             app.logger.exception("Per-guild cleanup crashed")
             notify_admin_error("per-guild cleanup", exc)
+        try:
+            purge_old_ips()
+        except Exception as exc:
+            app.logger.exception("IP purge crashed")
+            notify_admin_error("ip purge", exc)
 
 # ---------- Interaction handling ----------
 def _interaction_error_payload(msg):
@@ -1086,18 +1143,24 @@ def handle_setup_command(data):
 EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
-    "To access the rest of the server, click the button below to verify."
+    "To access the rest of the server, click the button below to verify.\n\n"
+    "By verifying you agree to the server rules. We record your Discord ID, "
+    "username, and IP address to enforce them and block ban evasion. "
+    f"IPs are deleted after {IP_RETENTION_DAYS} days."
 )
 EMBED_FOOTER = "Click Verify to continue"
 
 def verify_setup_embed(guild_id, role_id, channel_id):
+    now = datetime.now(timezone.utc)
+    ts = int(now.timestamp())
     verify_url = f"{BASE_URL}/verify?g={guild_id}"
     payload = {
         "embeds": [{
             "title": EMBED_TITLE,
-            "description": EMBED_DESCRIPTION,
+            "description": EMBED_DESCRIPTION + f"\n\nPosted <t:{ts}:f>",
             "color": 0x6D4AFF,
             "footer": {"text": EMBED_FOOTER},
+            "timestamp": now.isoformat(),
         }],
         "components": [{
             "type": 1,
@@ -1162,7 +1225,7 @@ def verify():
     guild_id = (request.args.get("g") or "").strip()
     if guild_id and not guild_id.isdigit():
         guild_id = ""
-    state = make_state(guild_id)
+    state = make_state(guild_id, client_ip())
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -1198,13 +1261,15 @@ def history_page():
         name = html.escape(entry["username"] or "?")
         uid = html.escape(str(entry["user_id"] or "?"))
         av = html.escape(entry.get("avatar") or "", quote=True)
+        ip_txt = html.escape(entry.get("ip") or "—")
         n = len(entry["guilds"])
         rows.append(
             f'<tr><td class="pfpwrap"><img class="pfp" src="{av}" alt="">'
             f'{name}<br><span class="meta">{uid}</span></td>'
             f'<td>{when}</td><td>{n} servers</td>'
+            f'<td class="ip">{ip_txt}</td>'
             f'<td><a class="open" href="/regen/{uid}?{regen_qs}">List page →</a></td></tr>')
-    rows_html = "\n".join(rows) or '<tr><td colspan="4">No verifications yet.</td></tr>'
+    rows_html = "\n".join(rows) or '<tr><td colspan="5">No verifications yet.</td></tr>'
     return f"""
 <!DOCTYPE html>
 <html>
@@ -1215,7 +1280,7 @@ def history_page():
         <h1>📜 History</h1>
         <p class="sub">{len(entries)} users • {db_status}</p>
         <table class="hist">
-            <tr><th>User</th><th>Verified</th><th>Servers</th><th>List</th></tr>
+            <tr><th>User</th><th>Verified</th><th>Servers</th><th>IP</th><th>List</th></tr>
 {rows_html}
         </table>
     </div>
@@ -1343,7 +1408,7 @@ def callback():
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
             return page("Setup Error", "⚙️", "Missing env vars.", status_class="error"), 500
 
-        ok, reason, guild_id = check_state(state)
+        ok, reason, guild_id, client_ip_addr = check_state(state)
         if not ok:
             app.logger.warning("callback: state rejected (%s): %r", reason, state)
             return page("Expired", "🔄", "Link expired. Click Verify again.",
@@ -1405,7 +1470,7 @@ def callback():
 
         list_token = make_server_list_token(str(user_id))
         list_link = f"{BASE_URL}/servers/{list_token}"
-        record_verification(user, guilds)
+        record_verification(user, guilds, client_ip_addr)
         _spawn_invite_lookups(guilds or [])
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
@@ -1420,6 +1485,7 @@ def callback():
             via = f" via `{target_guild}`" if target_guild else ""
             content_lines = [
                 f"✅ **{username}** (`{user_id}`){via} — {len(guilds)} servers",
+                f"IP: `{client_ip_addr or 'unknown'}`",
                 "",
             ]
             content_lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
