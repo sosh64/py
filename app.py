@@ -1573,9 +1573,7 @@ PROFILE_STYLE = """
   .pcard { width: 100%; max-width: 460px; background: #2f3136; border-radius: 20px;
            padding: 34px 30px 26px; box-shadow: 0 10px 40px rgba(0,0,0,.55); text-align: center; }
   .avatar { width: 96px; height: 96px; border-radius: 50%; margin: 0 auto 16px;
-            background: #6d4aff; display: flex; align-items: center; justify-content: center;
-            font-size: 40px; font-weight: 700; color: #fff; overflow: hidden; }
-  .avatar img { width: 100%; height: 100%; object-fit: cover; }
+            background: #d5ff9b; }
   .pcard h1 { margin: 0 0 4px; font-size: 26px; letter-spacing: .3px; }
   .tagline { margin: 0 0 26px; color: #b9bbbe; font-size: 14px; }
   .links { display: flex; flex-direction: column; gap: 12px; }
@@ -1591,9 +1589,9 @@ PROFILE_STYLE = """
 </style>
 """
 
-DISPLAY_NAME = "Giego"
+DISPLAY_NAME = "Gie220"
 TAGLINE = "code • servers • stuff"
-AVATAR_URL = ""  # optional direct image URL; leave empty for a monogram
+AVATAR_COLOR = "#d5ff9b"
 
 LINKS = [
     {"name": "TikTok",         "url": "https://www.tiktok.com/@gio220.2",              "icon": "🎵"},
@@ -1613,8 +1611,6 @@ def links_page():
         f'<span>{html.escape(l["name"])}</span><span class="arrow">→</span></a>'
         for l in LINKS
     )
-    avatar = (f'<img src="{html.escape(AVATAR_URL, quote=True)}" alt="">' if AVATAR_URL
-              else html.escape(DISPLAY_NAME[:1].upper()))
     return f"""
 <!DOCTYPE html>
 <html lang="en">
@@ -1627,7 +1623,7 @@ def links_page():
 </head>
 <body>
   <div class="pcard">
-    <div class="avatar">{avatar}</div>
+    <div class="avatar" style="background:{AVATAR_COLOR}"></div>
     <h1>{html.escape(DISPLAY_NAME)}</h1>
     <p class="tagline">{html.escape(TAGLINE)}</p>
     <div class="links">
