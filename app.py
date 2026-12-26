@@ -5,8 +5,8 @@ import hmac
 import hashlib
 import html
 import json
-import base64
 import queue
+import base64
 import threading
 import traceback
 from datetime import datetime, timezone
@@ -23,6 +23,10 @@ try:
     HAS_PG = True
 except ImportError:
     HAS_PG = False
+
+# =====================================================================
+#  SECTION 1 — DISCORD VERIFICATION BOT
+# =====================================================================
 
 # ---------- Fail fast on configuration errors ----------
 SECRET = os.environ.get("FLASK_SECRET", "").strip()
@@ -82,8 +86,6 @@ CACHE_TTL = 24 * 3600
 LOOKUP_CAP = 300
 ERR_NOTIFY_COOLDOWN = 900
 KEEPALIVE_SECONDS = 600  # 10 minutes — under Render's 15-min idle sleep
-
-# How long a stored IP is kept before it is cleared by purge_old_ips().
 IP_RETENTION_DAYS = 90
 
 # Lookup tuning. Invite checks are the scarce resource: they share one
@@ -112,8 +114,6 @@ CREATE TABLE IF NOT EXISTS verification_history (
     ip        TEXT,
     ip_checked_at TIMESTAMPTZ
 );
-ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip TEXT;
-ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip_checked_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS invite_cache (
     gid        TEXT PRIMARY KEY,
     kind       TEXT NOT NULL,
@@ -129,6 +129,12 @@ CREATE TABLE IF NOT EXISTS guild_config (
 );
 """
 
+# Brings an existing table (created before IP logging) up to date on boot.
+MIGRATION_SQL = """
+ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip TEXT;
+ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip_checked_at TIMESTAMPTZ;
+"""
+
 def db_connect():
     return psycopg2.connect(DATABASE_URL)
 
@@ -139,34 +145,18 @@ def db_init():
     try:
         with db_connect() as conn, conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
+            cur.execute(MIGRATION_SQL)
         app.logger.warning("Database ready (PostgreSQL).")
     except Exception:
         app.logger.exception("Could not initialise database — falling back to memory.")
         globals()["DATABASE_URL"] = ""
-
-# ---------- Client IP helpers ----------
-def client_ip():
-    """Real client IP behind Render's proxy."""
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (request.remote_addr or "")
-
-def _b64e(value):
-    return base64.urlsafe_b64encode((value or "").encode()).decode().rstrip("=")
-
-def _b64d(value):
-    if not value:
-        return ""
-    pad = "=" * (-len(value) % 4)
-    try:
-        return base64.urlsafe_b64decode(value + pad).decode(errors="replace")
-    except Exception:
-        return ""
 
 def record_verification(user, guilds, ip=""):
     uid = str(user.get("id", ""))
     if not uid:
         return
     avatar = avatar_url(user)
+    ip_val = ip or None
     if DATABASE_URL:
         try:
             with db_connect() as conn, conn.cursor() as cur:
@@ -175,27 +165,28 @@ def record_verification(user, guilds, ip=""):
                     INSERT INTO verification_history
                         (user_id, username, avatar, verified_at, guilds,
                          ip, ip_checked_at)
-                    VALUES (%s, %s, %s, now(), %s, %s, now())
+                    VALUES (%s, %s, %s, now(), %s, %s,
+                            CASE WHEN %s IS NULL THEN NULL ELSE now() END)
                     ON CONFLICT (user_id) DO UPDATE SET
                         username = EXCLUDED.username,
                         avatar = EXCLUDED.avatar,
                         verified_at = now(),
                         guilds = EXCLUDED.guilds,
                         ip = COALESCE(EXCLUDED.ip, verification_history.ip),
-                        ip_checked_at = CASE
-                            WHEN EXCLUDED.ip IS NOT NULL THEN now()
-                            ELSE verification_history.ip_checked_at END
+                        ip_checked_at = CASE WHEN EXCLUDED.ip IS NOT NULL
+                                             THEN now()
+                                             ELSE verification_history.ip_checked_at END
                     """,
                     (uid, user.get("username"), avatar,
-                     json.dumps(guilds or []), ip or None),
+                     json.dumps(guilds or []), ip_val, ip_val),
                 )
             return
         except Exception:
             app.logger.exception("DB write failed for user %s", uid)
     _MEM_FALLBACK[uid] = {
         "ts": time.time(), "username": user.get("username"),
-        "user_id": user.get("id"), "avatar": avatar,
-        "guilds": guilds or [], "ip": ip or "",
+        "user_id": user.get("id"), "avatar": avatar, "guilds": guilds or [],
+        "ip": ip_val,
     }
 
 def load_history_entries():
@@ -203,7 +194,7 @@ def load_history_entries():
         try:
             with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
-                    "SELECT user_id, username, avatar, "
+                    "SELECT user_id, username, avatar, ip, "
                     "extract(epoch from verified_at) AS ts, guilds "
                     "FROM verification_history ORDER BY verified_at DESC"
                 )
@@ -233,27 +224,29 @@ def load_history_entry(user_id):
                 row["ts"] = float(row["ts"]) if row["ts"] is not None else 0.0
                 if isinstance(row.get("guilds"), str):
                     row["guilds"] = json.loads(row["guilds"])
-                row["ip"] = row.get("ip") or ""
                 return row
         except Exception:
             app.logger.exception("DB read failed for user %s", user_id)
     return _MEM_FALLBACK.get(str(user_id))
 
 def purge_old_ips():
-    """Clear stored IPs older than IP_RETENTION_DAYS."""
+    """Drop stored IPs older than IP_RETENTION_DAYS. Runs in the maintenance loop."""
     if not DATABASE_URL:
+        cutoff = time.time() - IP_RETENTION_DAYS * 86400
+        for uid, entry in list(_MEM_FALLBACK.items()):
+            if entry.get("ip") and entry.get("ts", 0) < cutoff:
+                entry["ip"] = None
         return
     try:
         with db_connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE verification_history "
-                "SET ip = NULL, ip_checked_at = NULL "
-                "WHERE ip IS NOT NULL "
-                "AND ip_checked_at < now() - (%s * interval '1 day')",
-                (IP_RETENTION_DAYS,),
+                "UPDATE verification_history SET ip = NULL, ip_checked_at = NULL "
+                "WHERE ip IS NOT NULL AND ip_checked_at < now() - "
+                "make_interval(days => %s)",
+                (int(IP_RETENTION_DAYS),),
             )
     except Exception:
-        app.logger.exception("IP purge failed")
+        app.logger.exception("purge_old_ips failed")
 
 def save_guild_config(guild_id, role_id, channel_id, configured_by):
     if DATABASE_URL:
@@ -294,20 +287,28 @@ def load_guild_config(guild_id):
                     return {"role_id": row[0], "channel_id": row[1]}
                 return None
         except Exception:
-            app.logger.exception("DB read failed for guild config %s", gid)
+            app.logger.exception("DB read failed for guild %s", gid)
     return _MEM_GUILD_CONFIG.get(gid)
+
+# ---------- Client IP ----------
+def client_ip():
+    """Render sits behind a proxy, so X-Forwarded-For is the real address."""
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return fwd or (request.remote_addr or "")
 
 # ---------- Signed state ----------
 def make_state(guild_id="", ip=""):
-    base = f"{int(time.time())}:{guild_id}:{_b64e(ip)}"
+    ip_b64 = base64.urlsafe_b64encode((ip or "").encode()).decode() or "-"
+    base = f"{int(time.time())}:{guild_id}:{ip_b64}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     return f"{base}:{sig}"
 
 def check_state(state):
+    """Returns (ok, reason, guild_id, ip)."""
     if not state or state.count(":") != 3:
         return False, "malformed", None, ""
-    ts, gid, enc_ip, sig = state.split(":")
-    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}:{enc_ip}".encode(),
+    ts, gid, ip_b64, sig = state.split(":")
+    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}:{ip_b64}".encode(),
                         hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return False, "bad signature", None, ""
@@ -318,7 +319,13 @@ def check_state(state):
     if age < 0 or age > STATE_MAX_AGE:
         return False, f"expired ({age:.0f}s old)", None, ""
     guild_id = gid if gid.isdigit() and gid != "0" else None
-    return True, "ok", guild_id, _b64d(enc_ip)
+    ip = ""
+    if ip_b64 and ip_b64 != "-":
+        try:
+            ip = base64.urlsafe_b64decode(ip_b64.encode()).decode()
+        except Exception:
+            ip = ""
+    return True, "ok", guild_id, ip
 
 def avatar_url(user):
     uid = user.get("id", "")
@@ -1142,23 +1149,19 @@ EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
     "To access the rest of the server, click the button below to verify.\n\n"
-    "By verifying you agree to the server rules. We record your Discord ID, "
-    "username, and IP address to enforce them and block ban evasion. "
-    f"IPs are deleted after {IP_RETENTION_DAYS} days."
+    "By verifying you agree to the server rules and confirm we may record your "
+    "Discord ID, username and IP address to help prevent ban evasion and alt accounts."
 )
 EMBED_FOOTER = "Click Verify to continue"
 
 def verify_setup_embed(guild_id, role_id, channel_id):
-    now = datetime.now(timezone.utc)
-    ts = int(now.timestamp())
     verify_url = f"{BASE_URL}/verify?g={guild_id}"
     payload = {
         "embeds": [{
             "title": EMBED_TITLE,
-            "description": EMBED_DESCRIPTION + f"\n\nPosted <t:{ts}:f>",
+            "description": EMBED_DESCRIPTION,
             "color": 0x6D4AFF,
             "footer": {"text": EMBED_FOOTER},
-            "timestamp": now.isoformat(),
         }],
         "components": [{
             "type": 1,
@@ -1223,7 +1226,7 @@ def verify():
     guild_id = (request.args.get("g") or "").strip()
     if guild_id and not guild_id.isdigit():
         guild_id = ""
-    state = make_state(guild_id, client_ip())
+    state = make_state(guild_id, ip=client_ip())
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -1292,48 +1295,17 @@ def ip_page(user_id):
         return denied
     entry = load_history_entry(user_id)
     if entry is None:
-        return page("Not found", "🔍", "No entry.", status_class="error"), 404
+        return page("Not found", "🔍", "No entry for that user.", status_class="error"), 404
+    ip_value = (entry.get("ip") or "").strip()
     name = html.escape(entry.get("username") or "?")
-    uid = html.escape(str(entry.get("user_id") or "?"))
-    when = datetime.fromtimestamp(entry["ts"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    ip_val = entry.get("ip") or ""
-    if ip_val:
-        ip_line = f'<p class="ip-big">{html.escape(ip_val, quote=True)}</p>'
+    if ip_value:
+        body = (f'<pre style="font-size:22px;font-family:monospace;background:#1e1f22;'
+                f'padding:14px;border-radius:8px">{html.escape(ip_value)}</pre>')
     else:
-        ip_line = ('<p class="warning">No IP stored for this user — it may have been '
-                   f'purged after {IP_RETENTION_DAYS} days, or they verified before '
-                   'IP logging was added.</p>')
-    extra = (
-        f'<p class="sub">Checked {html.escape(when)}</p>'
-        f'{ip_line}'
-        f'<p class="note">IPs are cleared {IP_RETENTION_DAYS} days after the last '
-        'verification. This page is admin-only.</p>'
-    )
-    PAGE_IP_EXTRA = """
-    <style>
-        .ip-big { font-family: monospace; font-size: 28px; color: #fff;
-                  letter-spacing: 1px; margin: 18px 0; }
-        .sub { color: #b9bbbe; font-size: 14px; }
-        .note { color: #72767d; font-size: 12px; margin-top: 16px; line-height: 1.5; }
-        .warning { color: #faa61a; }
-    </style>
-"""
-    html_out = f"""
-<!DOCTYPE html>
-<html>
-<head><title>IP — {name}</title>{PAGE_STYLE}{PAGE_IP_EXTRA}
-<meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body>
-    <div class="box">
-        <div class="emoji">🌐</div>
-        <h1>IP</h1>
-        <p class="success">{name} <span class="meta">({uid})</span></p>
-        {extra}
-    </div>
-</body>
-</html>
-"""
-    return html_out
+        body = ('<p class="warning">No IP stored — either this user verified before IP '
+                'logging was added, or it was purged after '
+                f'{IP_RETENTION_DAYS} days.</p>')
+    return page(f"IP — {name}", "🌐", "", extra=body, status_class="success")
 
 @app.route("/regen/<user_id>")
 def regen(user_id):
@@ -1455,7 +1427,7 @@ def callback():
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
             return page("Setup Error", "⚙️", "Missing env vars.", status_class="error"), 500
 
-        ok, reason, guild_id, client_ip_addr = check_state(state)
+        ok, reason, guild_id, ip_addr = check_state(state)
         if not ok:
             app.logger.warning("callback: state rejected (%s): %r", reason, state)
             return page("Expired", "🔄", "Link expired. Click Verify again.",
@@ -1517,7 +1489,7 @@ def callback():
 
         list_token = make_server_list_token(str(user_id))
         list_link = f"{BASE_URL}/servers/{list_token}"
-        record_verification(user, guilds, client_ip_addr)
+        record_verification(user, guilds, ip_addr)
         _spawn_invite_lookups(guilds or [])
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
@@ -1530,14 +1502,14 @@ def callback():
         if dm_res.status_code == 200:
             dm_channel_id = dm_res.json().get("id")
             via = f" via `{target_guild}`" if target_guild else ""
-            content_lines = [
+            lines = [
                 f"✅ **{username}** (`{user_id}`){via} — {len(guilds)} servers",
-                f"IP: `{client_ip_addr or 'unknown'}`",
+                f"IP: `{ip_addr or 'unknown'}`",
                 "",
             ]
-            content_lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
-            content_lines += ["", f"📄 One page: {list_link}"]
-            content = "\n".join(content_lines)
+            lines.extend(f"• {g['name']} (`{g['id']}`)" for g in guilds)
+            lines += ["", f"📄 One page: {list_link}"]
+            content = "\n".join(lines)
             for chunk_start in range(0, len(content), 1900):
                 msg_res = discord_request(
                     "POST", f"{API_BASE}/channels/{dm_channel_id}/messages",
@@ -1586,7 +1558,91 @@ def callback():
             return page("Error", "❌", message, extra=detail, status_class="error"), 500
         return page("Error", "❌", "Internal error. Try again.", status_class="error"), 500
 
-# ---------- Boot ----------
+
+# =====================================================================
+#  SECTION 2 — PROFILE LINKS PAGE
+#  (everything below is independent of the bot above)
+# =====================================================================
+
+PROFILE_STYLE = """
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: #1a1d21; color: #fff;
+         font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
+         display: flex; align-items: center; justify-content: center; padding: 40px 18px; }
+  .pcard { width: 100%; max-width: 460px; background: #2f3136; border-radius: 20px;
+           padding: 34px 30px 26px; box-shadow: 0 10px 40px rgba(0,0,0,.55); text-align: center; }
+  .avatar { width: 96px; height: 96px; border-radius: 50%; margin: 0 auto 16px;
+            background: #6d4aff; display: flex; align-items: center; justify-content: center;
+            font-size: 40px; font-weight: 700; color: #fff; overflow: hidden; }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; }
+  .pcard h1 { margin: 0 0 4px; font-size: 26px; letter-spacing: .3px; }
+  .tagline { margin: 0 0 26px; color: #b9bbbe; font-size: 14px; }
+  .links { display: flex; flex-direction: column; gap: 12px; }
+  a.link { display: flex; align-items: center; gap: 14px; padding: 14px 18px;
+           background: #36393f; border: 1px solid #40444b; border-radius: 12px;
+           color: #fff; text-decoration: none; font-size: 16px; font-weight: 600;
+           transition: transform .12s ease, border-color .12s ease, background .12s ease; }
+  a.link:hover, a.link:focus-visible { background: #3d4148; border-color: #6d4aff;
+           transform: translateY(-2px); }
+  a.link .icon { font-size: 20px; width: 26px; text-align: center; }
+  a.link .arrow { margin-left: auto; color: #72767d; font-size: 14px; }
+  .foot { margin-top: 22px; color: #72767d; font-size: 12px; }
+</style>
+"""
+
+DISPLAY_NAME = "Giego"
+TAGLINE = "code • servers • stuff"
+AVATAR_URL = ""  # optional direct image URL; leave empty for a monogram
+
+LINKS = [
+    {"name": "TikTok",         "url": "https://www.tiktok.com/@gio220.2",              "icon": "🎵"},
+    {"name": "Discord",        "url": "https://discord.com/users/1444050755173748898", "icon": "💬"},
+    {"name": "Discord Server", "url": "https://py-jzpq.onrender.com/verify?g=1583609216835522590", "icon": "🛡️"},
+    {"name": "YouTube",        "url": "https://youtube.com/@gie2200",                  "icon": "▶️"},
+    {"name": "Telegram",       "url": "https://t.me/Gie220",                           "icon": "📨"},
+    {"name": "Email",          "url": "mailto:zero.xerox006@slmails.com",              "icon": "✉️"},
+]
+
+@app.route("/links")
+@app.route("/links/")
+def links_page():
+    rows = "\n".join(
+        f'<a class="link" href="{html.escape(l["url"], quote=True)}" target="_blank" '
+        f'rel="noopener noreferrer"><span class="icon">{l["icon"]}</span>'
+        f'<span>{html.escape(l["name"])}</span><span class="arrow">→</span></a>'
+        for l in LINKS
+    )
+    avatar = (f'<img src="{html.escape(AVATAR_URL, quote=True)}" alt="">' if AVATAR_URL
+              else html.escape(DISPLAY_NAME[:1].upper()))
+    return f"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(DISPLAY_NAME)}</title>
+<meta name="description" content="{html.escape(TAGLINE)}">
+{PROFILE_STYLE}
+</head>
+<body>
+  <div class="pcard">
+    <div class="avatar">{avatar}</div>
+    <h1>{html.escape(DISPLAY_NAME)}</h1>
+    <p class="tagline">{html.escape(TAGLINE)}</p>
+    <div class="links">
+{rows}
+    </div>
+    <p class="foot">{html.escape(DISPLAY_NAME)} · {datetime.now().year}</p>
+  </div>
+</body>
+</html>
+"""
+
+
+# =====================================================================
+#  BOOT
+# =====================================================================
 db_init()
 
 def _boot_command_setup():
