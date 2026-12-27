@@ -1279,7 +1279,7 @@ EMBED_DESCRIPTION = (
 )
 EMBED_FOOTER = "Click Verify to continue"
 
-EMBED2_TITLE = "🛡️ Verify — Tier 2"
+EMBED2_TITLE = "🛡️ Verify"
 EMBED2_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
     "To access the rest of the server, click the button below to verify.\n\n"
