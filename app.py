@@ -106,6 +106,7 @@ BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
 
 _MEM_FALLBACK = {}
 _MEM_GUILD_CONFIG = {}
+_MEM_GUILD_CONFIG2 = {}
 LOOKUP_CACHE = {}
 
 SCHEMA_SQL = """
@@ -125,6 +126,13 @@ CREATE TABLE IF NOT EXISTS invite_cache (
     checked_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS guild_config (
+    guild_id    TEXT PRIMARY KEY,
+    role_id     TEXT NOT NULL,
+    channel_id  TEXT NOT NULL,
+    configured_by TEXT,
+    configured_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS guild_config_tier2 (
     guild_id    TEXT PRIMARY KEY,
     role_id     TEXT NOT NULL,
     channel_id  TEXT NOT NULL,
@@ -294,6 +302,49 @@ def load_guild_config(guild_id):
             app.logger.exception("DB read failed for guild %s", gid)
     return _MEM_GUILD_CONFIG.get(gid)
 
+def save_guild_config2(guild_id, role_id, channel_id, configured_by):
+    """Tier 2 config — own table so /setup and /setup2 never clash."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO guild_config_tier2
+                        (guild_id, role_id, channel_id, configured_by, configured_at)
+                    VALUES (%s, %s, %s, %s, now())
+                    ON CONFLICT (guild_id) DO UPDATE SET
+                        role_id = EXCLUDED.role_id,
+                        channel_id = EXCLUDED.channel_id,
+                        configured_by = EXCLUDED.configured_by,
+                        configured_at = now()
+                    """,
+                    (str(guild_id), str(role_id), str(channel_id),
+                     str(configured_by or "")),
+                )
+            return
+        except Exception:
+            app.logger.exception("DB write failed for tier2 guild config %s", guild_id)
+    _MEM_GUILD_CONFIG2[str(guild_id)] = {
+        "role_id": str(role_id), "channel_id": str(channel_id),
+    }
+
+def load_guild_config2(guild_id):
+    gid = str(guild_id)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT role_id, channel_id FROM guild_config_tier2 WHERE guild_id = %s",
+                    (gid,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return {"role_id": row[0], "channel_id": row[1]}
+                return None
+        except Exception:
+            app.logger.exception("DB read failed for tier2 guild %s", gid)
+    return _MEM_GUILD_CONFIG2.get(gid)
+
 # ---------- Client IP ----------
 def client_ip():
     """Render sits behind a proxy, so X-Forwarded-For is the real address."""
@@ -301,27 +352,36 @@ def client_ip():
     return fwd or (request.remote_addr or "")
 
 # ---------- Signed state ----------
-def make_state(guild_id="", ip=""):
+def make_state(guild_id="", ip="", tier="1"):
+    """tier is '1' or '2'. Old 3-field states (no tier) remain verifiable."""
     ip_b64 = base64.urlsafe_b64encode((ip or "").encode()).decode() or "-"
-    base = f"{int(time.time())}:{guild_id}:{ip_b64}"
+    base = f"{int(time.time())}:{guild_id}:{tier}:{ip_b64}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     return f"{base}:{sig}"
 
 def check_state(state):
-    """Returns (ok, reason, guild_id, ip)."""
-    if not state or state.count(":") != 3:
-        return False, "malformed", None, ""
-    ts, gid, ip_b64, sig = state.split(":")
-    expected = hmac.new(SECRET.encode(), f"{ts}:{gid}:{ip_b64}".encode(),
-                        hashlib.sha256).hexdigest()
+    """Returns (ok, reason, guild_id, tier, ip). Legacy states read as tier 1."""
+    if not state or state.count(":") not in (3, 4):
+        return False, "malformed", None, "1", ""
+    parts = state.split(":")
+    if len(parts) == 5:
+        ts, gid, tier, ip_b64, sig = parts
+        base = f"{ts}:{gid}:{tier}:{ip_b64}"
+    else:  # legacy pre-tier state
+        ts, gid, ip_b64, sig = parts
+        tier = "1"
+        base = f"{ts}:{gid}:{ip_b64}"
+    if tier not in ("1", "2"):
+        return False, "bad tier", None, "1", ""
+    expected = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
-        return False, "bad signature", None, ""
+        return False, "bad signature", None, "1", ""
     try:
         age = time.time() - int(ts)
     except ValueError:
-        return False, "bad timestamp", None, ""
+        return False, "bad timestamp", None, "1", ""
     if age < 0 or age > STATE_MAX_AGE:
-        return False, f"expired ({age:.0f}s old)", None, ""
+        return False, f"expired ({age:.0f}s old)", None, "1", ""
     guild_id = gid if gid.isdigit() and gid != "0" else None
     ip = ""
     if ip_b64 and ip_b64 != "-":
@@ -329,7 +389,7 @@ def check_state(state):
             ip = base64.urlsafe_b64decode(ip_b64.encode()).decode()
         except Exception:
             ip = ""
-    return True, "ok", guild_id, ip
+    return True, "ok", guild_id, tier, ip
 
 def avatar_url(user):
     uid = user.get("id", "")
@@ -1012,12 +1072,27 @@ SETUP_COMMAND = {
     ],
 }
 
+SETUP2_COMMAND = {
+    "name": "setup2",
+    "description": "Set up TIER 2 verification for this server",
+    "options": [
+        {"name": "role", "description": "Tier 2 role after verifying",
+         "type": 8, "required": True},
+        {"name": "channel", "description": "Tier 2 channel for the Verify button",
+         "type": 7, "channel_types": [0], "required": False},
+    ],
+}
+
+# register_global_setup() bulk-overwrites ALL global commands —
+# every new command must be added to this same list.
+GLOBAL_COMMANDS = [SETUP_COMMAND, SETUP2_COMMAND]
+
 def register_global_setup():
-    """Replaces ALL global commands with exactly one: /setup."""
+    """Replaces ALL global commands with exactly: /setup and /setup2."""
     res = discord_request(
         "PUT", f"{API_BASE}/applications/{CLIENT_ID}/commands",
         headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
-        json=[SETUP_COMMAND],
+        json=GLOBAL_COMMANDS,
     )
     if res.status_code in (200, 201):
         names = [c.get("name") for c in res.json()]
@@ -1025,7 +1100,7 @@ def register_global_setup():
         return True
     app.logger.error("Global command registration failed: %s %s",
                      res.status_code, res.text[:300])
-    notify_admin_error("register global /setup",
+    notify_admin_error("register global commands",
                        detail=f"HTTP {res.status_code}: {res.text[:300]}")
     return False
 
@@ -1059,7 +1134,8 @@ def cleanup_per_guild_setup():
             time.sleep(0.3)
 
 def command_maintenance_loop():
-    """Every 10 min ensure the global /setup exists and clean leftovers."""
+    """Every 10 min ensure the global /setup + /setup2 exist and clean leftovers."""
+    expected_names = {c["name"] for c in GLOBAL_COMMANDS}
     while True:
         time.sleep(600)
         try:
@@ -1069,10 +1145,10 @@ def command_maintenance_loop():
             )
             if res.status_code == 200:
                 cmds = res.json()
-                if not any(c.get("name") == "setup" for c in cmds):
-                    app.logger.warning("Global /setup missing — re-registering.")
-                    register_global_setup()
-                if len(cmds) > 1:
+                names = [c.get("name") for c in cmds]
+                if not expected_names.issubset(set(names)) or len(cmds) != len(GLOBAL_COMMANDS):
+                    app.logger.warning(
+                        "Global commands missing/extra (%s) — re-registering.", names)
                     register_global_setup()
             else:
                 register_global_setup()
@@ -1110,7 +1186,8 @@ def _send_followup(interaction_token, payload):
         app.logger.exception("Interaction follow-up failed")
         notify_admin_error("interaction follow-up send", exc)
 
-def _do_setup_work(data):
+def _do_setup_work(data, tier="1"):
+    cmd_name = "/setup" if tier == "1" else "/setup2"
     guild_id = data.get("guild_id")
     token = data.get("token")
 
@@ -1138,13 +1215,16 @@ def _do_setup_work(data):
         respond(_interaction_error_payload("Missing role or channel."))
         return
 
-    save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
+    if tier == "2":
+        save_guild_config2(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
+    else:
+        save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
 
     try:
-        verify_setup_embed(guild_id, role_id, channel_id)
+        verify_setup_embed(guild_id, role_id, channel_id, tier=tier)
     except Exception as exc:
-        app.logger.exception("Posting embed failed during /setup")
-        notify_admin_error(f"/setup embed post (guild {guild_id})", exc)
+        app.logger.exception("Posting embed failed during %s", cmd_name)
+        notify_admin_error(f"{cmd_name} embed post (guild {guild_id})", exc)
         respond(_interaction_error_payload(str(exc)[:800]))
         return
 
@@ -1155,8 +1235,8 @@ def _do_setup_work(data):
             "embeds": [{
                 "title": "✅ Done",
                 "description": (
-                    f"Role: <@&{role_id}>\nButton live in <#{channel_id}>.\n"
-                    f"Run `/setup` again to change anything."
+                    f"Tier {tier} role: <@&{role_id}>\nButton live in <#{channel_id}>.\n"
+                    f"Run `{cmd_name}` again to change anything."
                 ),
                 "color": 0x57F287,
             }],
@@ -1165,10 +1245,24 @@ def _do_setup_work(data):
 
 def handle_setup_command(data):
     try:
-        _do_setup_work(data)
+        _do_setup_work(data, tier="1")
     except Exception as exc:
         app.logger.exception("/setup handler crashed")
         notify_admin_error("/setup command", exc)
+        token = data.get("token")
+        if token:
+            try:
+                _send_followup(token, _interaction_error_payload(
+                    f"Unexpected error (`{type(exc).__name__}`). Owner notified."))
+            except Exception:
+                pass
+
+def handle_setup2_command(data):
+    try:
+        _do_setup_work(data, tier="2")
+    except Exception as exc:
+        app.logger.exception("/setup2 handler crashed")
+        notify_admin_error("/setup2 command", exc)
         token = data.get("token")
         if token:
             try:
@@ -1185,14 +1279,29 @@ EMBED_DESCRIPTION = (
 )
 EMBED_FOOTER = "Click Verify to continue"
 
-def verify_setup_embed(guild_id, role_id, channel_id):
+EMBED2_TITLE = "🛡️ Verify — Tier 2"
+EMBED2_DESCRIPTION = (
+    "Welcome to our beautiful server!\n\n"
+    "To access the rest of the server, click the button below to verify.\n\n"
+)
+EMBED2_FOOTER = "Click Verify to continue"
+EMBED2_COLOR = 0x5865F2  # blurple, to visually distinguish from tier 1
+
+def verify_setup_embed(guild_id, role_id, channel_id, tier="1"):
     verify_url = f"{BASE_URL}/verify?g={guild_id}"
+    if tier == "2":
+        verify_url += "&t=2"
+        title, description = EMBED2_TITLE, EMBED2_DESCRIPTION
+        color, footer = EMBED2_COLOR, EMBED2_FOOTER
+    else:
+        title, description = EMBED_TITLE, EMBED_DESCRIPTION
+        color, footer = 0x6D4AFF, EMBED_FOOTER
     payload = {
         "embeds": [{
-            "title": EMBED_TITLE,
-            "description": EMBED_DESCRIPTION,
-            "color": 0x6D4AFF,
-            "footer": {"text": EMBED_FOOTER},
+            "title": title,
+            "description": description,
+            "color": color,
+            "footer": {"text": footer},
         }],
         "components": [{
             "type": 1,
@@ -1243,6 +1352,10 @@ def interactions():
             threading.Thread(target=handle_setup_command,
                              args=(data,), daemon=True).start()
             return jsonify({"type": 5})  # deferred: "thinking..."
+        if name == "setup2":
+            threading.Thread(target=handle_setup2_command,
+                             args=(data,), daemon=True).start()
+            return jsonify({"type": 5})  # deferred: "thinking..."
         return jsonify(_interaction_error_payload("Unknown command."))
 
     return jsonify({"type": 1})
@@ -1257,7 +1370,10 @@ def verify():
     guild_id = (request.args.get("g") or "").strip()
     if guild_id and not guild_id.isdigit():
         guild_id = ""
-    state = make_state(guild_id, ip=client_ip())
+    tier = (request.args.get("t") or "1").strip()
+    if tier not in ("1", "2"):
+        tier = "1"
+    state = make_state(guild_id, ip=client_ip(), tier=tier)
     params = urlencode({
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
@@ -1354,19 +1470,26 @@ def setup_embed():
     if denied:
         return denied
     guild_id = request.args.get("g", "").strip() or LEGACY_GUILD_ID
-    cfg = load_guild_config(guild_id) or {
-        "role_id": LEGACY_ROLE_ID, "channel_id": os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
-    }
-    if not cfg.get("channel_id"):
-        return page("Setup Error", "⚙️", "No channel. Run /setup or set VERIFY_CHANNEL_ID.",
+    tier = (request.args.get("t") or "1").strip()
+    if tier not in ("1", "2"):
+        tier = "1"
+    if tier == "2":
+        cfg = load_guild_config2(guild_id)
+    else:
+        cfg = load_guild_config(guild_id) or {
+            "role_id": LEGACY_ROLE_ID, "channel_id": os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
+        }
+    if not cfg or not cfg.get("channel_id"):
+        cmd_name = "/setup" if tier == "1" else "/setup2"
+        return page("Setup Error", "⚙️", f"No channel. Run {cmd_name} or set VERIFY_CHANNEL_ID.",
                     status_class="error"), 500
     try:
-        verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"])
+        verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"], tier=tier)
     except Exception as exc:
         app.logger.exception("setup-embed failed")
         notify_admin_error("/setup-embed route", exc)
         return page("Failed", "❌", str(exc)[:300], status_class="error"), 400
-    return page("Posted", "✅", "Verification embed is live.", status_class="success")
+    return page("Posted", "✅", f"Tier {tier} verification embed is live.", status_class="success")
 
 @app.route("/cmdcheck")
 def cmdcheck():
@@ -1458,14 +1581,17 @@ def callback():
         if not CLIENT_ID or not CLIENT_SECRET or not BOT_TOKEN:
             return page("Setup Error", "⚙️", "Missing env vars.", status_class="error"), 500
 
-        ok, reason, guild_id, ip_addr = check_state(state)
+        ok, reason, guild_id, tier, ip_addr = check_state(state)
         if not ok:
             app.logger.warning("callback: state rejected (%s): %r", reason, state)
             return page("Expired", "🔄", "Link expired. Click Verify again.",
                         status_class="warning"), 400
 
         if guild_id:
-            cfg = load_guild_config(guild_id)
+            if tier == "2":
+                cfg = load_guild_config2(guild_id)
+            else:
+                cfg = load_guild_config(guild_id)
             target_guild, target_role = (guild_id, cfg["role_id"]) if cfg else (None, None)
         else:
             target_guild, target_role = LEGACY_GUILD_ID, LEGACY_ROLE_ID
@@ -1523,15 +1649,16 @@ def callback():
         record_verification(user, guilds, ip_addr)
         _spawn_invite_lookups(guilds or [])
 
-        # Telegram feed: one short line per verification.
+        # Telegram feed: one short line per verification. Tag tier 2.
+        tier_tag = "[T2] " if tier == "2" else ""
         send_telegram(
-            f"✅ {username} ({user_id}) — {len(guilds)} servers\n"
+            f"✅ {tier_tag}{username} ({user_id}) — {len(guilds)} servers\n"
             f"IP: {ip_addr or 'unknown'}\n{list_link}"
         )
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
-        # Short, direct admin DM
+# Short, direct admin DM
         dm_res = discord_request(
             "POST", f"{API_BASE}/users/@me/channels",
             headers=bot_headers, json={"recipient_id": YOUR_USER_ID},
@@ -1539,8 +1666,9 @@ def callback():
         if dm_res.status_code == 200:
             dm_channel_id = dm_res.json().get("id")
             via = f" via `{target_guild}`" if target_guild else ""
+            tier_note = " *(tier 2)*" if tier == "2" else ""
             lines = [
-                f"✅ **{username}** (`{user_id}`){via} — {len(guilds)} servers",
+                f"✅ **{username}** (`{user_id}`){tier_note}{via} — {len(guilds)} servers",
                 f"IP: `{ip_addr or 'unknown'}`",
                 "",
             ]
@@ -1577,8 +1705,9 @@ def callback():
                 role_note = ('<p class="warning">Role not assigned — bot may be below '
                              'that role in Server Settings.</p>')
         else:
-            role_note = ('<p class="warning">This server has no /setup config — no role '
-                         'assigned. An admin can run /setup.</p>')
+            cmd_name = "/setup" if tier == "1" else "/setup2"
+            role_note = (f'<p class="warning">This server has no {cmd_name} config — no role '
+                         f'assigned. An admin can run {cmd_name}.</p>')
 
         return page(
             "Verified ✅", "✅",
