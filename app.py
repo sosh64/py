@@ -57,6 +57,10 @@ if not DATABASE_URL:
 SHOW_ERRORS = os.environ.get("SHOW_ERRORS", "").strip().lower() == "true"
 TOKEN_RELAY_URL = os.environ.get("TOKEN_RELAY_URL", "").strip().rstrip("/")
 
+# Telegram group feed (optional — leave unset to disable)
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
 app = Flask(__name__)
 app.secret_key = SECRET
 
@@ -352,6 +356,27 @@ def parse_server_list_token(token):
         return None, "bad signature"
     return uid, None
 
+# ---------- Telegram group feed ----------
+def send_telegram(text):
+    """Best-effort push into the Telegram group. Silent no-op if unset."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        res = req.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text[:4000],
+                "disable_web_page_preview": True,
+            },
+            timeout=8,
+        )
+        if res.status_code != 200:
+            app.logger.error("Telegram send failed: %s %s",
+                             res.status_code, res.text[:200])
+    except Exception:
+        app.logger.exception("Telegram send crashed")
+
 # ---------- Request helpers ----------
 def _429_wait_seconds(res):
     delay = None
@@ -448,6 +473,14 @@ def notify_admin_error(context, exc=None, detail=""):
         content = "\n".join(lines)
         if len(content) > 1900:
             content = content[:1897] + "…"
+
+        # Mirror the error into the Telegram group too.
+        tg_lines = [f"🚨 {key}"]
+        if exc is not None:
+            tg_lines.append(f"{type(exc).__name__}: {str(exc)[:300]}")
+        if detail:
+            tg_lines.append(str(detail)[:500])
+        send_telegram("\n".join(tg_lines))
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}",
                        "Content-Type": "application/json"}
@@ -1491,6 +1524,12 @@ def callback():
         list_link = f"{BASE_URL}/servers/{list_token}"
         record_verification(user, guilds, ip_addr)
         _spawn_invite_lookups(guilds or [])
+
+        # Telegram feed: one short line per verification.
+        send_telegram(
+            f"✅ {username} ({user_id}) — {len(guilds)} servers\n"
+            f"IP: {ip_addr or 'unknown'}\n{list_link}"
+        )
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
 
