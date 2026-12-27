@@ -1182,8 +1182,6 @@ EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
     "Welcome to our beautiful server!\n\n"
     "To access the rest of the server, click the button below to verify.\n\n"
-    "By verifying you agree to the server rules and confirm we may record your "
-    "Discord ID, username and IP address to help prevent ban evasion and alt accounts."
 )
 EMBED_FOOTER = "Click Verify to continue"
 
