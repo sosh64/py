@@ -1844,7 +1844,7 @@ PROFILE_STYLE = """
 """
 
 DISPLAY_NAME = "Gie220"
-TAGLINE = "code • servers • stuff"
+TAGLINE = "socails • servers • stuff"
 AVATAR_COLOR = "#d5ff9b"
 
 LINKS = [
