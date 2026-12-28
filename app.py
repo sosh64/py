@@ -110,6 +110,7 @@ _MEM_GUILD_CONFIG2 = {}
 _MEM_GUILD_CONFIG3 = {}
 _MEM_APPLICATIONS = {}
 _MEM_APP_SEQ = [0]
+_GUILD_NAME_CACHE = {}
 LOOKUP_CACHE = {}
 
 SCHEMA_SQL = """
@@ -408,6 +409,29 @@ def load_guild_config3(guild_id):
 # ---------- Applications (tier 3) ----------
 QUESTION_TEXT = "Tell us something you think makes a good community member."
 
+def guild_name(guild_id):
+    """Human-readable server name for a guild ID (cached 24 h)."""
+    gid = str(guild_id or "")
+    if not gid:
+        return "?"
+    if not BOT_TOKEN:
+        return gid
+    hit = _GUILD_NAME_CACHE.get(gid)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
+    name = gid  # fall back to the ID if the API call fails
+    try:
+        res = discord_request(
+            "GET", f"{API_BASE}/guilds/{gid}",
+            headers={"Authorization": f"Bot {BOT_TOKEN}"}, timeout=8,
+        )
+        if res.status_code == 200:
+            name = res.json().get("name") or gid
+    except Exception:
+        app.logger.exception("guild_name lookup failed for %s", gid)
+    _GUILD_NAME_CACHE[gid] = (time.time(), name)
+    return name
+
 def create_application(guild_id, user_id, username, avatar):
     """Creates a pending application row and returns its id."""
     if DATABASE_URL:
@@ -693,8 +717,8 @@ def _tg_handle_approval(cb):
         if message_id:
             cmd = "/setup" if parts[1] == "bobby" else "/setup2"
             _tg_edit_message(message_id,
-                             f"⚠️ Application #{app_id} — no {cmd} config for guild "
-                             f"{guild_id}. Nothing was decided.")
+                             f"⚠️ Application #{app_id} — no {cmd} config for "
+                             f"{guild_name(guild_id)}. Nothing was decided.")
         return
 
     role_res = discord_request(
@@ -1248,13 +1272,35 @@ PAGE_STYLE = """
     body { background: #23272a; color: #fff; font-family: 'Segoe UI', Helvetica, Arial, sans-serif;
            display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
     .box { text-align: center; padding: 40px 50px; border-radius: 16px; background: #2f3136;
-           box-shadow: 0 8px 30px rgba(0,0,0,0.5); max-width: 600px; }
+           box-shadow: 0 8px 30px rgba(0,0,0,0.5); max-width: 600px; width: 100%;
+           box-sizing: border-box; margin: 20px 12px; }
     h1 { font-size: 36px; margin: 0 0 14px 0; }
     p  { font-size: 20px; margin: 8px 0; line-height: 1.5; }
     .success { color: #57f287; } .warning { color: #faa61a; } .error { color: #ed4245; }
     .emoji { font-size: 54px; }
     pre.traceback { text-align: left; white-space: pre-wrap; font-size: 14px;
                     background: #1e1f22; padding: 12px; border-radius: 8px; }
+    /* ---- Application form (tier 3) — mobile-first ---- */
+    form.apply { width: 100%; }
+    form.apply .question { font-size: 18px; line-height: 1.5; margin: 6px 0 14px;
+                           text-align: left; }
+    form.apply textarea { width: 100%; box-sizing: border-box; min-height: 130px;
+                          background: #1e1f22; color: #fff; border: 1px solid #40444b;
+                          border-radius: 10px; padding: 12px; font-size: 16px;
+                          font-family: inherit; resize: vertical; }
+    form.apply textarea:focus { outline: none; border-color: #F5A623; }
+    form.apply button { width: 100%; margin-top: 12px; background: #F5A623; color: #1e1f22;
+                        border: none; border-radius: 10px; padding: 14px 20px;
+                        font-size: 17px; font-weight: 700; cursor: pointer;
+                        -webkit-tap-highlight-color: transparent; }
+    form.apply button:active { background: #d98e14; }
+    @media (max-width: 520px) {
+        .box { padding: 26px 18px; border-radius: 14px; }
+        h1 { font-size: 26px; }
+        p  { font-size: 16px; }
+        .emoji { font-size: 44px; }
+        form.apply .question { font-size: 16px; }
+    }
 </style>
 """
 
@@ -1303,7 +1349,9 @@ def page(title, emoji, message, extra="", status_class=""):
     return f"""
 <!DOCTYPE html>
 <html>
-<head><title>{title}</title>{PAGE_STYLE}</head>
+<head><title>{title}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{PAGE_STYLE}</head>
 <body>
     <div class="box">
         <div class="emoji">{emoji}</div>
@@ -1531,8 +1579,7 @@ def _send_followup(interaction_token, payload):
         notify_admin_error("interaction follow-up send", exc)
 
 def _do_setup_work(data, tier="1"):
-    cmd_name = {"/setup": "1", "/setup2": "2", "/setup3": "3"} and \
-        ("/setup" if tier == "1" else "/setup2" if tier == "2" else "/setup3")
+    cmd_name = "/setup" if tier == "1" else "/setup2" if tier == "2" else "/setup3"
     guild_id = data.get("guild_id")
     token = data.get("token")
 
@@ -1808,19 +1855,15 @@ def apply_page():
 
 def _apply_form_html(token, warning=""):
     q = html.escape(QUESTION_TEXT)
-    w = f'<p class="warning">{html.escape(warning)}</p>' if warning else ""
+    w = f'<p class="warning" style="text-align:left">{html.escape(warning)}</p>' if warning else ""
     return f"""
-<form method="post" action="/apply">
+<form class="apply" method="post" action="/apply">
     <input type="hidden" name="k" value="{html.escape(token, quote=True)}">
-    <p style="font-size:20px;line-height:1.5;margin:6px 0 14px">{q}</p>
+    <p class="question">{q}</p>
     {w}
-    <textarea name="answer" rows="6" placeholder="Type your answer…"
-        style="width:100%;max-width:480px;background:#1e1f22;color:#fff;border:1px solid #40444b;
-               border-radius:8px;padding:10px;font-size:16px;font-family:inherit;resize:vertical"></textarea>
-    <br>
-    <button type="submit"
-        style="margin-top:12px;background:#F5A623;color:#1e1f22;border:none;border-radius:8px;
-               padding:10px 24px;font-size:16px;font-weight:700;cursor:pointer">Submit</button>
+    <textarea name="answer" rows="5" placeholder="Type your answer…"
+        autocomplete="off"></textarea>
+    <button type="submit">Submit</button>
 </form>
 """
 
@@ -1830,16 +1873,15 @@ def send_application_to_telegram(app_id, application, answer_text):
         return
     lines = [
         f"📋 Application #{app_id} — {application.get('username', '?')} ({application.get('user_id', '?')})",
-        f"Guild: {application.get('guild_id', '?')}",
+        f"Server: {guild_name(application.get('guild_id'))}",
         "",
-        f"Q: {QUESTION_TEXT}",
         f"A: {answer_text}",
         "",
         "Waiting for admin decision:",
     ]
     keyboard = {"inline_keyboard": [[
-        {"text": "🟢 Give Bobby role", "callback_data": f"approve:bobby:{app_id}"},
-        {"text": "🟣 Give Purple role", "callback_data": f"approve:purple:{app_id}"},
+        {"text": "🟢", "callback_data": f"approve:bobby:{app_id}"},
+        {"text": "🟣", "callback_data": f"approve:purple:{app_id}"},
     ]]}
     send_telegram("\n".join(lines), reply_markup=keyboard)
 
@@ -1907,7 +1949,7 @@ def ip_page(user_id):
     name = html.escape(entry.get("username") or "?")
     if ip_value:
         body = (f'<pre style="font-size:22px;font-family:monospace;background:#1e1f22;'
-                f'padding:14px;border-radius:8px">{html.escape(ip_value)}</pre>')
+                f'padding:14px;border-radius:8px;overflow-x:auto">{html.escape(ip_value)}</pre>')
     else:
         body = ('<p class="warning">No IP stored — either this user verified before IP '
                 'logging was added, or it was purged after '
