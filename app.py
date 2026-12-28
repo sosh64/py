@@ -541,7 +541,7 @@ def client_ip():
 
 # ---------- Signed state ----------
 def make_state(guild_id="", ip="", tier="1"):
-    """tier is '1', '2' or '3'. Old 3-field states (no tier) remain verifiable."""
+    """tier is '1', '2' or '3'. Old states without a tier still validate as tier 1."""
     ip_b64 = base64.urlsafe_b64encode((ip or "").encode()).decode() or "-"
     base = f"{int(time.time())}:{guild_id}:{tier}:{ip_b64}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
@@ -627,7 +627,8 @@ def send_telegram(text, reply_markup=None):
                              res.status_code, res.text[:200])
     except Exception:
         app.logger.exception("Telegram send crashed")
-        # ---------- Telegram command listener (/find) ----------
+
+# ---------- Telegram command listener (/find) + application approvals ----------
 TG_FIND_LIMIT = 10
 _TG_OFFSET = [0]
 
@@ -687,63 +688,99 @@ def _tg_handle_approval(cb):
 
     def answer(text):
         if cb_id:
-            _tg_api("answerCallbackQuery", callback_query_id=cb_id, text=text[:190])
+            _tg_api("answerCallbackQuery", callback_query_id=cb_id,
+                    text=str(text)[:190])
 
-    parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "approve" or parts[1] not in ("bobby", "purple"):
-        answer("Unknown request.")
-        return
-    label = "Bobby" if parts[1] == "bobby" else "Purple"
-    app_id = parts[2]
-    application = load_application(app_id)
-    if not application:
-        answer("Application not found.")
+    def edit(text):
         if message_id:
-            _tg_edit_message(message_id, f"⚠️ Application #{app_id} — not found.")
-        return
-    if application.get("status") == "decided":
-        answer("Already decided.")
-        if message_id:
-            _tg_edit_message(message_id,
-                             f"✅ Application #{app_id} — {application.get('username', '?')} — "
-                             f"already decided ({application.get('decided_role') or '?'}).")
-        return
+            _tg_edit_message(message_id, text)
 
-    guild_id = application.get("guild_id")
-    cfg = (load_guild_config(guild_id) if parts[1] == "bobby"
-           else load_guild_config2(guild_id))
-    if not cfg:
-        answer("Role not configured.")
-        if message_id:
-            cmd = "/setup" if parts[1] == "bobby" else "/setup2"
-            _tg_edit_message(message_id,
-                             f"⚠️ Application #{app_id} — no {cmd} config for "
-                             f"{guild_name(guild_id)}. Nothing was decided.")
-        return
+    try:
+        parts = data.split(":")
+        if len(parts) != 3 or parts[0] != "approve" or parts[1] not in ("bobby", "purple"):
+            answer("Unknown request.")
+            edit("⚠️ Unknown approval request.")
+            return
+        role_label = parts[1]                      # "bobby" or "purple"
+        pretty = "Bobby" if role_label == "bobby" else "Purple"
+        app_id = parts[2]
 
-    role_res = discord_request(
-        "PUT",
-        f"{API_BASE}/guilds/{guild_id}/members/{application['user_id']}/roles/{cfg['role_id']}",
-        headers={"Authorization": f"Bot {BOT_TOKEN}"},
-    )
-    if role_res.status_code in (200, 204):
-        if decide_application(app_id, parts[1]):
-            answer(f"{label} role assigned.")
-            if message_id:
-                _tg_edit_message(message_id,
-                                 f"✅ Application #{app_id} — {application.get('username', '?')} — "
-                                 f"approved → {label} role assigned.")
-        else:
-            answer("Could not record decision.")
-    else:
-        app.logger.error("Tier 3 role add failed: %s %s",
-                         role_res.status_code, role_res.text[:200])
-        answer("Role add failed.")
-        if message_id:
-            _tg_edit_message(message_id,
-                             f"❌ Application #{app_id} — role add failed (HTTP "
-                             f"{role_res.status_code}). Check role hierarchy (the bot must be "
-                             f"above the {label} role). Nothing was decided.")
+        application = load_application(app_id)
+        if not application:
+            answer("Application not found.")
+            edit(f"⚠️ Application #{app_id} — not found in the database. "
+                 f"(Was it submitted before a restart with no DATABASE_URL?)")
+            return
+        if application.get("status") == "decided":
+            answer("Already decided.")
+            edit(f"✅ Application #{app_id} — {application.get('username', '?')} — "
+                 f"already decided ({application.get('decided_role') or '?'}).")
+            return
+
+        guild_id = application.get("guild_id")
+        cfg = (load_guild_config(guild_id) if role_label == "bobby"
+               else load_guild_config2(guild_id))
+        if not cfg:
+            cmd = "/setup" if role_label == "bobby" else "/setup2"
+            answer("Role not configured.")
+            edit(f"⚠️ Application #{app_id} — no {cmd} config for "
+                 f"{guild_name(guild_id)}. Nothing decided — run {cmd}, then tap again.")
+            return
+
+        res = discord_request(
+            "PUT",
+            f"{API_BASE}/guilds/{guild_id}/members/{application['user_id']}/roles/{cfg['role_id']}",
+            headers={"Authorization": f"Bot {BOT_TOKEN}"},
+        )
+        if res.status_code in (200, 204):
+            if decide_application(app_id, role_label):
+                answer(f"{pretty} role assigned.")
+                edit(f"✅ Application #{app_id} — {application.get('username', '?')} — "
+                     f"approved → {pretty} role assigned.")
+            elif (load_application(app_id) or {}).get("decided_role") == role_label:
+                # Double-tap on the same button: role is correct, just confirm.
+                answer("Already decided.")
+                edit(f"✅ Application #{app_id} — {application.get('username', '?')} — "
+                     f"approved → {pretty} role assigned.")
+            else:
+                # Role WAS added but recording failed — do NOT claim clean success.
+                answer("Role added, but recording the decision failed.")
+                edit(f"⚠️ Application #{app_id} — the {pretty} role was ADDED, but "
+                     f"saving the decision failed. Do NOT tap again unless you're "
+                     f"sure — it would try to add the role a second time.")
+                notify_admin_error(f"tier-3 decide-record (app {app_id})",
+                                   detail="Role PUT succeeded but decide_application failed.")
+            return
+
+        # Role add failed — explain WHY, with Discord's own message when available.
+        try:
+            err = (res.json() or {}).get("message", "")
+        except Exception:
+            err = res.text[:120]
+        hint = ""
+        if res.status_code == 403:
+            hint = (" — the bot is probably BELOW that role in Server Settings → "
+                    "Roles (drag the bot's role above bobby/purple), or lacks "
+                    "Manage Roles.")
+        elif res.status_code == 404:
+            hint = " — user or role not found (the user may have left the server)."
+        answer("Failed — see the message.")
+        edit(f"❌ Application #{app_id} — {pretty} role add FAILED "
+             f"(HTTP {res.status_code}: {err or 'no detail'}){hint}\n"
+             f"Nothing was decided — fix it and tap again.")
+        app.logger.error("Tier-3 role add failed: %s %s",
+                         res.status_code, res.text[:300])
+        notify_admin_error(f"tier-3 role add (app {app_id})",
+                           detail=f"HTTP {res.status_code}: {res.text[:300]}")
+    except Exception as exc:
+        app.logger.exception("Telegram approval handler crashed")
+        try:
+            answer(f"Error: {type(exc).__name__}")
+            edit(f"❌ Approval crashed: {type(exc).__name__}: {str(exc)[:200]}.\n"
+                 f"Nothing was decided — fix it and tap again.")
+        except Exception:
+            pass
+        notify_admin_error("telegram approval handler", exc)
 
 def telegram_command_loop():
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -767,18 +804,16 @@ def telegram_command_loop():
                 msg = upd.get("message") or {}
                 chat_id = (msg.get("chat") or {}).get("id")
                 text = (msg.get("text") or "").strip()
-                if str(chat_id) != str(TELEGRAM_CHAT_ID):
-                    continue
-                if text.startswith("/find"):
+                if str(chat_id) == str(TELEGRAM_CHAT_ID) and text.startswith("/find"):
                     query = text[5:].strip()
                     if not query:
                         _tg_reply("Usage: /find <username or user ID>")
                         continue
                     try:
                         _tg_find(query)
-                    except Exception as exc:
+                    except Exception:
                         app.logger.exception("Telegram /find failed")
-                        _tg_reply(f"❌ Search failed: {type(exc).__name__}")
+                        _tg_reply("❌ Search failed.")
                     continue
                 cb = upd.get("callback_query")
                 if cb:
@@ -1831,8 +1866,8 @@ def apply_page():
         return page("Already decided", "🗂️", "This application has already been reviewed.",
                     status_class="warning"), 409
     if application.get("status") == "submitted":
-        return page("Already submitted", "📨",
-                    "Your application is in — an admin will look at it soon.",
+        return page("Submitted", "📨",
+                    "Your application is in and an admin will look at it soon.",
                     status_class="warning"), 409
 
     if request.method == "POST":
@@ -1842,8 +1877,8 @@ def apply_page():
             return page("Please fill in the form", "📝", "", extra=body,
                         status_class="warning"), 200
         if not submit_application(app_id, answer_text[:2000]):
-            return page("Already submitted", "📨",
-                        "Your application is in — an admin will look at it soon.",
+            return page("Submitted", "📨",
+                        "Your application is in and an admin will look at it soon.",
                         status_class="warning"), 409
         send_application_to_telegram(app_id, application, answer_text[:2000])
         return page("Application submitted", "📨",
