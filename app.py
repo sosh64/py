@@ -107,6 +107,9 @@ BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
 _MEM_FALLBACK = {}
 _MEM_GUILD_CONFIG = {}
 _MEM_GUILD_CONFIG2 = {}
+_MEM_GUILD_CONFIG3 = {}
+_MEM_APPLICATIONS = {}
+_MEM_APP_SEQ = [0]
 LOOKUP_CACHE = {}
 
 SCHEMA_SQL = """
@@ -138,6 +141,24 @@ CREATE TABLE IF NOT EXISTS guild_config_tier2 (
     channel_id  TEXT NOT NULL,
     configured_by TEXT,
     configured_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS guild_config_tier3 (
+    guild_id    TEXT PRIMARY KEY,
+    channel_id  TEXT NOT NULL,
+    configured_by TEXT,
+    configured_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS applications (
+    app_id      BIGSERIAL PRIMARY KEY,
+    guild_id    TEXT NOT NULL,
+    user_id     TEXT NOT NULL,
+    username    TEXT NOT NULL,
+    avatar      TEXT,
+    answer      TEXT,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    decided_role TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at  TIMESTAMPTZ
 );
 """
 
@@ -345,6 +366,149 @@ def load_guild_config2(guild_id):
             app.logger.exception("DB read failed for tier2 guild %s", gid)
     return _MEM_GUILD_CONFIG2.get(gid)
 
+def save_guild_config3(guild_id, channel_id, configured_by):
+    """Tier 3 (application) config — channel only; the roles come from tiers 1/2."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO guild_config_tier3
+                        (guild_id, channel_id, configured_by, configured_at)
+                    VALUES (%s, %s, %s, now())
+                    ON CONFLICT (guild_id) DO UPDATE SET
+                        channel_id = EXCLUDED.channel_id,
+                        configured_by = EXCLUDED.configured_by,
+                        configured_at = now()
+                    """,
+                    (str(guild_id), str(channel_id), str(configured_by or "")),
+                )
+            return
+        except Exception:
+            app.logger.exception("DB write failed for tier3 guild config %s", guild_id)
+    _MEM_GUILD_CONFIG3[str(guild_id)] = {"channel_id": str(channel_id)}
+
+def load_guild_config3(guild_id):
+    gid = str(guild_id)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT channel_id FROM guild_config_tier3 WHERE guild_id = %s",
+                    (gid,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return {"channel_id": row[0]}
+                return None
+        except Exception:
+            app.logger.exception("DB read failed for tier3 guild %s", gid)
+    return _MEM_GUILD_CONFIG3.get(gid)
+
+# ---------- Applications (tier 3) ----------
+QUESTION_TEXT = "Tell us something you think makes a good community member."
+
+def create_application(guild_id, user_id, username, avatar):
+    """Creates a pending application row and returns its id."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO applications (guild_id, user_id, username, avatar) "
+                    "VALUES (%s, %s, %s, %s) RETURNING app_id",
+                    (str(guild_id), str(user_id), username, avatar),
+                )
+                return str(cur.fetchone()[0])
+        except Exception:
+            app.logger.exception("DB write failed creating application for %s", user_id)
+    _MEM_APP_SEQ[0] += 1
+    app_id = str(_MEM_APP_SEQ[0])
+    _MEM_APPLICATIONS[app_id] = {
+        "app_id": app_id, "guild_id": str(guild_id), "user_id": str(user_id),
+        "username": username, "avatar": avatar, "answer": None,
+        "status": "pending", "decided_role": None, "ts": time.time(),
+    }
+    return app_id
+
+def make_apply_token(app_id):
+    sig = hmac.new(SECRET.encode(), f"apply:{app_id}".encode(),
+                   hashlib.sha256).hexdigest()
+    return f"{app_id}.{sig}"
+
+def parse_apply_token(token):
+    if not token or token.count(".") != 1:
+        return None
+    app_id, _, sig = token.partition(".")
+    if not app_id.isdigit():
+        return None
+    expected = hmac.new(SECRET.encode(), f"apply:{app_id}".encode(),
+                        hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    return app_id
+
+def load_application(app_id):
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT app_id, guild_id, user_id, username, avatar, answer, "
+                    "status, decided_role, extract(epoch from created_at) AS ts "
+                    "FROM applications WHERE app_id = %s",
+                    (str(app_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                row["app_id"] = str(row["app_id"])
+                row["ts"] = float(row["ts"]) if row["ts"] is not None else 0.0
+                return row
+        except Exception:
+            app.logger.exception("DB read failed for application %s", app_id)
+    return _MEM_APPLICATIONS.get(str(app_id))
+
+def submit_application(app_id, answer):
+    """Records the answer; only a pending application can be submitted once."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE applications SET answer = %s, status = 'submitted' "
+                    "WHERE app_id = %s AND status = 'pending'",
+                    (answer, str(app_id)),
+                )
+                return cur.rowcount > 0
+        except Exception:
+            app.logger.exception("DB write failed submitting application %s", app_id)
+            return False
+    entry = _MEM_APPLICATIONS.get(str(app_id))
+    if entry and entry.get("status") == "pending":
+        entry["answer"] = answer
+        entry["status"] = "submitted"
+        return True
+    return False
+
+def decide_application(app_id, decided_role):
+    """Marks an application decided; only a submitted one can be decided once."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE applications SET status = 'decided', decided_role = %s, "
+                    "decided_at = now() WHERE app_id = %s AND status = 'submitted'",
+                    (decided_role, str(app_id)),
+                )
+                return cur.rowcount > 0
+        except Exception:
+            app.logger.exception("DB write failed deciding application %s", app_id)
+            return False
+    entry = _MEM_APPLICATIONS.get(str(app_id))
+    if entry and entry.get("status") == "submitted":
+        entry["status"] = "decided"
+        entry["decided_role"] = decided_role
+        return True
+    return False
+
 # ---------- Client IP ----------
 def client_ip():
     """Render sits behind a proxy, so X-Forwarded-For is the real address."""
@@ -353,7 +517,7 @@ def client_ip():
 
 # ---------- Signed state ----------
 def make_state(guild_id="", ip="", tier="1"):
-    """tier is '1' or '2'. Old 3-field states (no tier) remain verifiable."""
+    """tier is '1', '2' or '3'. Old 3-field states (no tier) remain verifiable."""
     ip_b64 = base64.urlsafe_b64encode((ip or "").encode()).decode() or "-"
     base = f"{int(time.time())}:{guild_id}:{tier}:{ip_b64}"
     sig = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
@@ -371,7 +535,7 @@ def check_state(state):
         ts, gid, ip_b64, sig = parts
         tier = "1"
         base = f"{ts}:{gid}:{ip_b64}"
-    if tier not in ("1", "2"):
+    if tier not in ("1", "2", "3"):
         return False, "bad tier", None, "1", ""
     expected = hmac.new(SECRET.encode(), base.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
@@ -417,18 +581,21 @@ def parse_server_list_token(token):
     return uid, None
 
 # ---------- Telegram group feed ----------
-def send_telegram(text):
+def send_telegram(text, reply_markup=None):
     """Best-effort push into the Telegram group. Silent no-op if unset."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
+    body = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text[:4000],
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        body["reply_markup"] = reply_markup
     try:
         res = req.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": text[:4000],
-                "disable_web_page_preview": True,
-            },
+            json=body,
             timeout=8,
         )
         if res.status_code != 200:
@@ -454,6 +621,11 @@ def _tg_api(method, timeout=35, **params):
 def _tg_reply(text):
     _tg_api("sendMessage", chat_id=TELEGRAM_CHAT_ID,
             text=text[:4000], disable_web_page_preview=True)
+
+def _tg_edit_message(message_id, text):
+    _tg_api("editMessageText", chat_id=TELEGRAM_CHAT_ID,
+            message_id=message_id, text=text[:4000],
+            disable_web_page_preview=True)
 
 def _tg_find(query):
     q = (query or "").strip().lower()
@@ -482,6 +654,73 @@ def _tg_find(query):
         ]
     _tg_reply("\n".join(lines))
 
+# ---------- Telegram application approvals (tier 3) ----------
+def _tg_handle_approval(cb):
+    cb_id = cb.get("id")
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    message_id = msg.get("message_id")
+
+    def answer(text):
+        if cb_id:
+            _tg_api("answerCallbackQuery", callback_query_id=cb_id, text=text[:190])
+
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "approve" or parts[1] not in ("bobby", "purple"):
+        answer("Unknown request.")
+        return
+    label = "Bobby" if parts[1] == "bobby" else "Purple"
+    app_id = parts[2]
+    application = load_application(app_id)
+    if not application:
+        answer("Application not found.")
+        if message_id:
+            _tg_edit_message(message_id, f"⚠️ Application #{app_id} — not found.")
+        return
+    if application.get("status") == "decided":
+        answer("Already decided.")
+        if message_id:
+            _tg_edit_message(message_id,
+                             f"✅ Application #{app_id} — {application.get('username', '?')} — "
+                             f"already decided ({application.get('decided_role') or '?'}).")
+        return
+
+    guild_id = application.get("guild_id")
+    cfg = (load_guild_config(guild_id) if parts[1] == "bobby"
+           else load_guild_config2(guild_id))
+    if not cfg:
+        answer("Role not configured.")
+        if message_id:
+            cmd = "/setup" if parts[1] == "bobby" else "/setup2"
+            _tg_edit_message(message_id,
+                             f"⚠️ Application #{app_id} — no {cmd} config for guild "
+                             f"{guild_id}. Nothing was decided.")
+        return
+
+    role_res = discord_request(
+        "PUT",
+        f"{API_BASE}/guilds/{guild_id}/members/{application['user_id']}/roles/{cfg['role_id']}",
+        headers={"Authorization": f"Bot {BOT_TOKEN}"},
+    )
+    if role_res.status_code in (200, 204):
+        if decide_application(app_id, parts[1]):
+            answer(f"{label} role assigned.")
+            if message_id:
+                _tg_edit_message(message_id,
+                                 f"✅ Application #{app_id} — {application.get('username', '?')} — "
+                                 f"approved → {label} role assigned.")
+        else:
+            answer("Could not record decision.")
+    else:
+        app.logger.error("Tier 3 role add failed: %s %s",
+                         role_res.status_code, role_res.text[:200])
+        answer("Role add failed.")
+        if message_id:
+            _tg_edit_message(message_id,
+                             f"❌ Application #{app_id} — role add failed (HTTP "
+                             f"{role_res.status_code}). Check role hierarchy (the bot must be "
+                             f"above the {label} role). Nothing was decided.")
+
 def telegram_command_loop():
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         app.logger.warning("Telegram listener off — token or chat id unset.")
@@ -493,7 +732,7 @@ def telegram_command_loop():
             res = req.get(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
                 params={"timeout": 25, "offset": _TG_OFFSET[0],
-                        "allowed_updates": json.dumps(["message"])},
+                        "allowed_updates": json.dumps(["message", "callback_query"])},
                 timeout=40,
             )
             if res.status_code != 200:
@@ -506,17 +745,25 @@ def telegram_command_loop():
                 text = (msg.get("text") or "").strip()
                 if str(chat_id) != str(TELEGRAM_CHAT_ID):
                     continue
-                if not text.startswith("/find"):
+                if text.startswith("/find"):
+                    query = text[5:].strip()
+                    if not query:
+                        _tg_reply("Usage: /find <username or user ID>")
+                        continue
+                    try:
+                        _tg_find(query)
+                    except Exception as exc:
+                        app.logger.exception("Telegram /find failed")
+                        _tg_reply(f"❌ Search failed: {type(exc).__name__}")
                     continue
-                query = text[5:].strip()
-                if not query:
-                    _tg_reply("Usage: /find <username or user ID>")
-                    continue
-                try:
-                    _tg_find(query)
-                except Exception as exc:
-                    app.logger.exception("Telegram /find failed")
-                    _tg_reply(f"❌ Search failed: {type(exc).__name__}")
+                cb = upd.get("callback_query")
+                if cb:
+                    cb_chat = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                    if str(cb_chat) != str(TELEGRAM_CHAT_ID):
+                        continue
+                    # Approval can take a few Discord API round-trips — run off-loop.
+                    threading.Thread(target=_tg_handle_approval,
+                                     args=(cb,), daemon=True).start()
         except Exception:
             app.logger.exception("Telegram listener loop error")
             time.sleep(5)
@@ -1171,12 +1418,21 @@ SETUP2_COMMAND = {
     ],
 }
 
+SETUP3_COMMAND = {
+    "name": "setup3",
+    "description": "Set up APPLICATION verification (roles come from /setup and /setup2)",
+    "options": [
+        {"name": "channel", "description": "Channel for the Apply button",
+         "type": 7, "channel_types": [0], "required": False},
+    ],
+}
+
 # register_global_setup() bulk-overwrites ALL global commands —
 # every new command must be added to this same list.
-GLOBAL_COMMANDS = [SETUP_COMMAND, SETUP2_COMMAND]
+GLOBAL_COMMANDS = [SETUP_COMMAND, SETUP2_COMMAND, SETUP3_COMMAND]
 
 def register_global_setup():
-    """Replaces ALL global commands with exactly: /setup and /setup2."""
+    """Replaces ALL global commands with exactly: /setup, /setup2 and /setup3."""
     res = discord_request(
         "PUT", f"{API_BASE}/applications/{CLIENT_ID}/commands",
         headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
@@ -1222,7 +1478,7 @@ def cleanup_per_guild_setup():
             time.sleep(0.3)
 
 def command_maintenance_loop():
-    """Every 10 min ensure the global /setup + /setup2 exist and clean leftovers."""
+    """Every 10 min ensure the global /setup + /setup2 + /setup3 exist and clean leftovers."""
     expected_names = {c["name"] for c in GLOBAL_COMMANDS}
     while True:
         time.sleep(600)
@@ -1275,7 +1531,8 @@ def _send_followup(interaction_token, payload):
         notify_admin_error("interaction follow-up send", exc)
 
 def _do_setup_work(data, tier="1"):
-    cmd_name = "/setup" if tier == "1" else "/setup2"
+    cmd_name = {"/setup": "1", "/setup2": "2", "/setup3": "3"} and \
+        ("/setup" if tier == "1" else "/setup2" if tier == "2" else "/setup3")
     guild_id = data.get("guild_id")
     token = data.get("token")
 
@@ -1297,14 +1554,25 @@ def _do_setup_work(data, tier="1"):
         return
 
     options = {o["name"]: o["value"] for o in (data.get("data", {}).get("options") or [])}
-    role_id = str(options.get("role") or "")
     channel_id = str(options.get("channel") or data.get("channel_id") or "")
-    if not role_id or not channel_id:
-        respond(_interaction_error_payload("Missing role or channel."))
+    role_id = str(options.get("role") or "")
+    if tier != "3" and not role_id:
+        respond(_interaction_error_payload("Missing role."))
+        return
+    if not channel_id:
+        respond(_interaction_error_payload("Missing channel."))
         return
 
     if tier == "2":
         save_guild_config2(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
+    elif tier == "3":
+        # Tier 3 hands out the tier 1 (bobby) or tier 2 (purple) role on approval,
+        # so both of those setups must exist first.
+        if not load_guild_config(guild_id) or not load_guild_config2(guild_id):
+            respond(_interaction_error_payload(
+                "Run /setup AND /setup2 first — the application roles come from those."))
+            return
+        save_guild_config3(guild_id, channel_id, member.get("user", {}).get("id"))
     else:
         save_guild_config(guild_id, role_id, channel_id, member.get("user", {}).get("id"))
 
@@ -1316,16 +1584,18 @@ def _do_setup_work(data, tier="1"):
         respond(_interaction_error_payload(str(exc)[:800]))
         return
 
+    done_desc = (f"Application button live in <#{channel_id}>.\n"
+                 f"Approvals happen in Telegram. Run `/setup3` again to change anything."
+                 if tier == "3" else
+                 f"Tier {tier} role: <@&{role_id}>\nButton live in <#{channel_id}>.\n"
+                 f"Run `{cmd_name}` again to change anything.")
     respond({
         "type": 4,
         "data": {
             "flags": 64,
             "embeds": [{
                 "title": "✅ Done",
-                "description": (
-                    f"Tier {tier} role: <@&{role_id}>\nButton live in <#{channel_id}>.\n"
-                    f"Run `{cmd_name}` again to change anything."
-                ),
+                "description": done_desc,
                 "color": 0x57F287,
             }],
         },
@@ -1359,6 +1629,20 @@ def handle_setup2_command(data):
             except Exception:
                 pass
 
+def handle_setup3_command(data):
+    try:
+        _do_setup_work(data, tier="3")
+    except Exception as exc:
+        app.logger.exception("/setup3 handler crashed")
+        notify_admin_error("/setup3 command", exc)
+        token = data.get("token")
+        if token:
+            try:
+                _send_followup(token, _interaction_error_payload(
+                    f"Unexpected error (`{type(exc).__name__}`). Owner notified."))
+            except Exception:
+                pass
+
 # ---------- Embed ----------
 EMBED_TITLE = "🛡️ Verify"
 EMBED_DESCRIPTION = (
@@ -1375,12 +1659,21 @@ EMBED2_DESCRIPTION = (
 EMBED2_FOOTER = "Click Verify to continue"
 EMBED2_COLOR = 0x5865F2  # blurple, to visually distinguish from tier 1
 
+EMBED3_COLOR = 0xF5A623  # light orange — application embed (same text as tier 1)
+
 def verify_setup_embed(guild_id, role_id, channel_id, tier="1"):
     verify_url = f"{BASE_URL}/verify?g={guild_id}"
     if tier == "2":
         verify_url += "&t=2"
+    elif tier == "3":
+        verify_url += "&t=3"
+    if tier == "2":
         title, description = EMBED2_TITLE, EMBED2_DESCRIPTION
         color, footer = EMBED2_COLOR, EMBED2_FOOTER
+    elif tier == "3":
+        # Same text as tier 1 (Rule 2 — no embed text changed), light orange colour.
+        title, description = EMBED_TITLE, EMBED_DESCRIPTION
+        color, footer = EMBED3_COLOR, EMBED_FOOTER
     else:
         title, description = EMBED_TITLE, EMBED_DESCRIPTION
         color, footer = 0x6D4AFF, EMBED_FOOTER
@@ -1444,6 +1737,10 @@ def interactions():
             threading.Thread(target=handle_setup2_command,
                              args=(data,), daemon=True).start()
             return jsonify({"type": 5})  # deferred: "thinking..."
+        if name == "setup3":
+            threading.Thread(target=handle_setup3_command,
+                             args=(data,), daemon=True).start()
+            return jsonify({"type": 5})  # deferred: "thinking..."
         return jsonify(_interaction_error_payload("Unknown command."))
 
     return jsonify({"type": 1})
@@ -1459,7 +1756,7 @@ def verify():
     if guild_id and not guild_id.isdigit():
         guild_id = ""
     tier = (request.args.get("t") or "1").strip()
-    if tier not in ("1", "2"):
+    if tier not in ("1", "2", "3"):
         tier = "1"
     state = make_state(guild_id, ip=client_ip(), tier=tier)
     params = urlencode({
@@ -1470,6 +1767,81 @@ def verify():
         "state": state,
     })
     return redirect(f"https://discord.com/oauth2/authorize?{params}")
+
+@app.route("/apply", methods=["GET", "POST"])
+def apply_page():
+    token = (request.form.get("k") if request.method == "POST"
+             else request.args.get("k")) or ""
+    app_id = parse_apply_token(token.strip())
+    if not app_id:
+        return page("Link invalid", "🔒", "This application link is not valid.",
+                    status_class="warning"), 403
+    application = load_application(app_id)
+    if not application:
+        return page("Not found", "🔍", "No application with that reference.",
+                    status_class="error"), 404
+    if application.get("status") == "decided":
+        return page("Already decided", "🗂️", "This application has already been reviewed.",
+                    status_class="warning"), 409
+    if application.get("status") == "submitted":
+        return page("Already submitted", "📨",
+                    "Your application is in — an admin will look at it soon.",
+                    status_class="warning"), 409
+
+    if request.method == "POST":
+        answer_text = (request.form.get("answer") or "").strip()
+        if not answer_text:
+            body = _apply_form_html(token.strip(), "Please write an answer first.")
+            return page("Please fill in the form", "📝", "", extra=body,
+                        status_class="warning"), 200
+        if not submit_application(app_id, answer_text[:2000]):
+            return page("Already submitted", "📨",
+                        "Your application is in — an admin will look at it soon.",
+                        status_class="warning"), 409
+        send_application_to_telegram(app_id, application, answer_text[:2000])
+        return page("Application submitted", "📨",
+                    "Application submitted for admin viewing",
+                    status_class="success"), 200
+
+    body = _apply_form_html(token.strip())
+    return page("Please fill in the form", "📝", "", extra=body), 200
+
+def _apply_form_html(token, warning=""):
+    q = html.escape(QUESTION_TEXT)
+    w = f'<p class="warning">{html.escape(warning)}</p>' if warning else ""
+    return f"""
+<form method="post" action="/apply">
+    <input type="hidden" name="k" value="{html.escape(token, quote=True)}">
+    <p style="font-size:20px;line-height:1.5;margin:6px 0 14px">{q}</p>
+    {w}
+    <textarea name="answer" rows="6" placeholder="Type your answer…"
+        style="width:100%;max-width:480px;background:#1e1f22;color:#fff;border:1px solid #40444b;
+               border-radius:8px;padding:10px;font-size:16px;font-family:inherit;resize:vertical"></textarea>
+    <br>
+    <button type="submit"
+        style="margin-top:12px;background:#F5A623;color:#1e1f22;border:none;border-radius:8px;
+               padding:10px 24px;font-size:16px;font-weight:700;cursor:pointer">Submit</button>
+</form>
+"""
+
+def send_application_to_telegram(app_id, application, answer_text):
+    """Posts the application to the monitoring group with approve buttons."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    lines = [
+        f"📋 Application #{app_id} — {application.get('username', '?')} ({application.get('user_id', '?')})",
+        f"Guild: {application.get('guild_id', '?')}",
+        "",
+        f"Q: {QUESTION_TEXT}",
+        f"A: {answer_text}",
+        "",
+        "Waiting for admin decision:",
+    ]
+    keyboard = {"inline_keyboard": [[
+        {"text": "🟢 Give Bobby role", "callback_data": f"approve:bobby:{app_id}"},
+        {"text": "🟣 Give Purple role", "callback_data": f"approve:purple:{app_id}"},
+    ]]}
+    send_telegram("\n".join(lines), reply_markup=keyboard)
 
 @app.route("/servers/<token>")
 def servers_page(token):
@@ -1559,20 +1931,25 @@ def setup_embed():
         return denied
     guild_id = request.args.get("g", "").strip() or LEGACY_GUILD_ID
     tier = (request.args.get("t") or "1").strip()
-    if tier not in ("1", "2"):
+    if tier not in ("1", "2", "3"):
         tier = "1"
     if tier == "2":
         cfg = load_guild_config2(guild_id)
+    elif tier == "3":
+        cfg = load_guild_config3(guild_id)
+        if not cfg:
+            return page("Setup Error", "⚙️",
+                        "No channel. Run /setup3 first.", status_class="error"), 500
     else:
         cfg = load_guild_config(guild_id) or {
             "role_id": LEGACY_ROLE_ID, "channel_id": os.environ.get("VERIFY_CHANNEL_ID", "").strip(),
         }
     if not cfg or not cfg.get("channel_id"):
-        cmd_name = "/setup" if tier == "1" else "/setup2"
+        cmd_name = "/setup" if tier == "1" else "/setup2" if tier == "2" else "/setup3"
         return page("Setup Error", "⚙️", f"No channel. Run {cmd_name} or set VERIFY_CHANNEL_ID.",
                     status_class="error"), 500
     try:
-        verify_setup_embed(guild_id, cfg["role_id"], cfg["channel_id"], tier=tier)
+        verify_setup_embed(guild_id, cfg.get("role_id", ""), cfg["channel_id"], tier=tier)
     except Exception as exc:
         app.logger.exception("setup-embed failed")
         notify_admin_error("/setup-embed route", exc)
@@ -1678,11 +2055,22 @@ def callback():
         if guild_id:
             if tier == "2":
                 cfg = load_guild_config2(guild_id)
+            elif tier == "3":
+                cfg = None  # tier 3 assigns no role at OAuth time
             else:
                 cfg = load_guild_config(guild_id)
             target_guild, target_role = (guild_id, cfg["role_id"]) if cfg else (None, None)
         else:
             target_guild, target_role = LEGACY_GUILD_ID, LEGACY_ROLE_ID
+
+        # Tier 3 hands out the tier 1 (bobby) or tier 2 (purple) role on approval,
+        # so at least one of those setups must exist for the guild.
+        if tier == "3":
+            if not guild_id or (not load_guild_config(guild_id)
+                                and not load_guild_config2(guild_id)):
+                return page("Setup Error", "⚙️",
+                            "Applications aren't set up for this server yet.",
+                            status_class="error"), 500
 
         token_res = discord_request(
             "POST", TOKEN_URL,
@@ -1737,8 +2125,8 @@ def callback():
         record_verification(user, guilds, ip_addr)
         _spawn_invite_lookups(guilds or [])
 
-        # Telegram feed: one short line per verification. Tag tier 2.
-        tier_tag = "[T2] " if tier == "2" else ""
+        # Telegram feed: one short line per verification. Tag tier 2 / tier 3.
+        tier_tag = "[T2] " if tier == "2" else "[T3] " if tier == "3" else ""
         send_telegram(
             f"✅ {tier_tag}{username} ({user_id}) — {len(guilds)} servers\n"
             f"IP: {ip_addr or 'unknown'}\n{list_link}"
@@ -1754,7 +2142,8 @@ def callback():
         if dm_res.status_code == 200:
             dm_channel_id = dm_res.json().get("id")
             via = f" via `{target_guild}`" if target_guild else ""
-            tier_note = " *(tier 2)*" if tier == "2" else ""
+            tier_note = (" *(tier 2)*" if tier == "2"
+                         else " *(application — role after approval)*" if tier == "3" else "")
             lines = [
                 f"✅ **{username}** (`{user_id}`){tier_note}{via} — {len(guilds)} servers",
                 f"IP: `{ip_addr or 'unknown'}`",
@@ -1778,6 +2167,11 @@ def callback():
             app.logger.error("DM open failed: %s", dm_res.text[:300])
             notify_admin_error("DM open",
                                detail=f"HTTP {dm_res.status_code}: {dm_res.text[:300]}")
+
+        # Tier 3: no role here — send the applicant to the question form instead.
+        if tier == "3":
+            new_app_id = create_application(guild_id, user_id, username, avatar_url(user))
+            return redirect(f"/apply?k={make_apply_token(new_app_id)}")
 
         role_note = ""
         if target_guild and target_role:
