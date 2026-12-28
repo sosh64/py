@@ -436,6 +436,94 @@ def send_telegram(text):
                              res.status_code, res.text[:200])
     except Exception:
         app.logger.exception("Telegram send crashed")
+        # ---------- Telegram command listener (/find) ----------
+TG_FIND_LIMIT = 10
+_TG_OFFSET = [0]
+
+def _tg_api(method, timeout=35, **params):
+    if not TELEGRAM_BOT_TOKEN:
+        return None
+    try:
+        res = req.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+                       json=params, timeout=timeout)
+        return res.json()
+    except Exception:
+        app.logger.exception("Telegram API call %s failed", method)
+        return None
+
+def _tg_reply(text):
+    _tg_api("sendMessage", chat_id=TELEGRAM_CHAT_ID,
+            text=text[:4000], disable_web_page_preview=True)
+
+def _tg_find(query):
+    q = (query or "").strip().lower()
+    entries = load_history_entries()
+    hits = []
+    for e in entries:
+        name = (e.get("username") or "").lower()
+        uid = str(e.get("user_id") or "")
+        if q in name or uid.startswith(q):
+            hits.append(e)
+    if not hits:
+        _tg_reply(f'🔍 No users matching "{query}"')
+        return
+    shown = hits[:TG_FIND_LIMIT]
+    lines = [f'🔍 "{query}" — {len(hits)} match(es)' +
+             (f", showing {len(shown)}" if len(hits) > len(shown) else "")]
+    for i, e in enumerate(shown, 1):
+        when = datetime.fromtimestamp(e.get("ts", 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        token = make_server_list_token(str(e.get("user_id")))
+        lines += [
+            "",
+            f"{i}. {e.get('username')}  ({e.get('user_id')})",
+            f"   Verified {when} • {len(e.get('guilds') or [])} servers",
+            f"   IP: {e.get('ip') or 'none'}",
+            f"   {BASE_URL}/servers/{token}",
+        ]
+    _tg_reply("\n".join(lines))
+
+def telegram_command_loop():
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        app.logger.warning("Telegram listener off — token or chat id unset.")
+        return
+    time.sleep(3)
+    _tg_api("deleteWebhook")  # getUpdates fails if a webhook is set
+    while True:
+        try:
+            res = req.get(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
+                params={"timeout": 25, "offset": _TG_OFFSET[0],
+                        "allowed_updates": json.dumps(["message"])},
+                timeout=40,
+            )
+            if res.status_code != 200:
+                time.sleep(5)
+                continue
+            for upd in (res.json().get("result") or []):
+                _TG_OFFSET[0] = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                chat_id = (msg.get("chat") or {}).get("id")
+                text = (msg.get("text") or "").strip()
+                if str(chat_id) != str(TELEGRAM_CHAT_ID):
+                    continue
+                if not text.startswith("/find"):
+                    continue
+                query = text[5:].strip()
+                if not query:
+                    _tg_reply("Usage: /find <username or user ID>")
+                    continue
+                try:
+                    _tg_find(query)
+                except Exception as exc:
+                    app.logger.exception("Telegram /find failed")
+                    _tg_reply(f"❌ Search failed: {type(exc).__name__}")
+        except Exception:
+            app.logger.exception("Telegram listener loop error")
+            time.sleep(5)
+
+# starts itself at import — no boot edits needed
+if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+    threading.Thread(target=telegram_command_loop, daemon=True).start()
 
 # ---------- Request helpers ----------
 def _429_wait_seconds(res):
