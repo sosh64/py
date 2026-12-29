@@ -646,9 +646,12 @@ def _tg_api(method, timeout=35, **params):
         app.logger.exception("Telegram API call %s failed", method)
         return None
 
-def _tg_reply(text):
-    _tg_api("sendMessage", chat_id=TELEGRAM_CHAT_ID,
-            text=text[:4000], disable_web_page_preview=True)
+def _tg_reply(text, parse_mode=None):
+    kwargs = dict(chat_id=TELEGRAM_CHAT_ID,
+                  text=text[:4000], disable_web_page_preview=True)
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    _tg_api("sendMessage", **kwargs)
 
 def _tg_edit_message(message_id, text):
     _tg_api("editMessageText", chat_id=TELEGRAM_CHAT_ID,
