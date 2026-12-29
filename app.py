@@ -605,7 +605,7 @@ def parse_server_list_token(token):
     return uid, None
 
 # ---------- Telegram group feed ----------
-def send_telegram(text, reply_markup=None):
+def send_telegram(text, reply_markup=None, parse_mode=None):
     """Best-effort push into the Telegram group. Silent no-op if unset."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
@@ -616,6 +616,9 @@ def send_telegram(text, reply_markup=None):
     }
     if reply_markup is not None:
         body["reply_markup"] = reply_markup
+    if parse_mode:
+        body["parse_mode"] = parse_mode
+
     try:
         res = req.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
