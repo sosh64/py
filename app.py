@@ -633,6 +633,7 @@ def send_telegram(text, reply_markup=None, parse_mode=None):
 
 # ---------- Telegram command listener (/find) + application approvals ----------
 TG_FIND_LIMIT = 10
+TG_MESSAGE_LIMIT = 3900   # stay under Telegram's 4096 hard cap so tags are never cut
 _TG_OFFSET = [0]
 
 def _tg_api(method, timeout=35, **params):
@@ -646,17 +647,41 @@ def _tg_api(method, timeout=35, **params):
         app.logger.exception("Telegram API call %s failed", method)
         return None
 
+def _tg_strip_html(text):
+    """Plain-text fallback: drop tags so a rejected HTML send still delivers."""
+    return re.sub(r"<[^>]+>", "", text)
+
 def _tg_reply(text, parse_mode=None):
-    kwargs = dict(chat_id=TELEGRAM_CHAT_ID,
-                  text=text[:4000], disable_web_page_preview=True)
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return None
+    payload = dict(chat_id=TELEGRAM_CHAT_ID,
+                   text=text[:TG_MESSAGE_LIMIT],
+                   disable_web_page_preview=True)
     if parse_mode:
-        kwargs["parse_mode"] = parse_mode
-    _tg_api("sendMessage", **kwargs)
+        payload["parse_mode"] = parse_mode
+    res = _tg_api("sendMessage", **payload)
+    # Telegram rejects the WHOLE message if one tag is broken — retry as plain text.
+    if parse_mode and isinstance(res, dict) and not res.get("ok"):
+        app.logger.warning("Telegram rejected %s message: %s",
+                           parse_mode, str(res.get("description"))[:200])
+        payload.pop("parse_mode", None)
+        payload["text"] = _tg_strip_html(text)[:TG_MESSAGE_LIMIT]
+        return _tg_api("sendMessage", **payload)
+    return res
 
 def _tg_edit_message(message_id, text):
     _tg_api("editMessageText", chat_id=TELEGRAM_CHAT_ID,
-            message_id=message_id, text=text[:4000],
+            message_id=message_id, text=text[:TG_MESSAGE_LIMIT],
             disable_web_page_preview=True)
+
+def _tg_ip_html(ip_value):
+    """Stored IP as a clickable link to whatismyipaddress.com, HTML-escaped."""
+    ip_value = (ip_value or "").strip()
+    if not ip_value:
+        return "none"
+    esc = html.escape
+    return (f'<a href="https://whatismyipaddress.com/ip/{esc(ip_value, quote=True)}">'
+            f'{esc(ip_value)}</a>')
 
 def _tg_find(query):
     raw = (query or "").strip()
@@ -672,26 +697,32 @@ def _tg_find(query):
         if q in name or q in uid:
             hits.append(e)
     if not hits:
-        _tg_reply(f'🔍 No users matching "{raw}" '
+        _tg_reply(f'🔍 No users matching "{html.escape(raw)}" '
                   f'(searched {len(entries)} verified users by username or user ID)')
         return
+
     shown = hits[:TG_FIND_LIMIT]
     esc = html.escape
     lines = [f'🔍 "{esc(raw)}" — {len(hits)} match(es)' +
              (f", showing {len(shown)}" if len(hits) > len(shown) else "")]
+    added = 0
     for i, e in enumerate(shown, 1):
         when = datetime.fromtimestamp(e.get("ts", 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         token = make_server_list_token(str(e.get("user_id")))
-        ip_val = (e.get("ip") or "").strip()
-        ip_line = (f'<a href="https://whatismyipaddress.com/ip/{esc(ip_val)}">{esc(ip_val)}</a>'
-                   if ip_val else "none")
-        lines += [
+        block = [
             "",
             f"{i}. {esc(e.get('username') or '')}  ({esc(str(e.get('user_id') or ''))})",
             f"   Verified {when} • {len(e.get('guilds') or [])} servers",
-            f"   IP: {ip_line}",
+            f"   IP: {_tg_ip_html(e.get('ip'))}",
             f"   {BASE_URL}/servers/{token}",
         ]
+        # Add whole entries only — never slice mid-tag.
+        if len("\n".join(lines + block)) > TG_MESSAGE_LIMIT:
+            break
+        lines += block
+        added += 1
+    if added < len(shown):
+        lines.append(f"\n… {len(shown) - added} more match(es) not shown — narrow your search.")
     _tg_reply("\n".join(lines), parse_mode="HTML")
 
 # ---------- Telegram application approvals (tier 3) ----------
