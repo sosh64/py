@@ -2209,11 +2209,16 @@ def callback():
         record_verification(user, guilds, ip_addr)
         _spawn_invite_lookups(guilds or [])
 
-        # Telegram feed: one short line per verification. Tag tier 2 / tier 3.
+                # Telegram feed: one short line per verification. Tag tier 2 / tier 3.
+        # parse_mode="HTML" so the IP is a clickable whatismyipaddress.com link.
         tier_tag = "[T2] " if tier == "2" else "[T3] " if tier == "3" else ""
+        safe_ip = html.escape(ip_addr or "")
+        ip_line = (f'<a href="https://whatismyipaddress.com/ip/{safe_ip}">{safe_ip}</a>'
+                   if safe_ip else "unknown")
         send_telegram(
-            f"✅ {tier_tag}{username} ({user_id}) — {len(guilds)} servers\n"
-            f"IP: {ip_addr or 'unknown'}\n{list_link}"
+            f"✅ {tier_tag}{html.escape(username or '')} ({user_id}) — {len(guilds)} servers\n"
+            f"IP: {ip_line}\n{list_link}",
+            parse_mode="HTML",
         )
 
         bot_headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
