@@ -814,8 +814,10 @@ def telegram_command_loop():
                 msg = upd.get("message") or {}
                 chat_id = (msg.get("chat") or {}).get("id")
                 text = (msg.get("text") or "").strip()
-                if str(chat_id) == str(TELEGRAM_CHAT_ID) and text.startswith("/find"):
-                    query = text[5:].strip()
+                                if str(chat_id) == str(TELEGRAM_CHAT_ID) and text.lower().startswith("/find"):
+                    # Handles "/find gie", "/find@BotName gie" and "/find @gie"
+                    query = text.split(None, 1)[1].strip() if " " in text else ""
+                    query = query.lstrip("@").strip()
                     if not query:
                         _tg_reply("Usage: /find <username or user ID>")
                         continue
