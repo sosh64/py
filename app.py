@@ -659,20 +659,25 @@ def _tg_edit_message(message_id, text):
             disable_web_page_preview=True)
 
 def _tg_find(query):
-    q = (query or "").strip().lower()
+    raw = (query or "").strip()
+    q = raw.lstrip("@").strip().lower()
+    if not q:
+        _tg_reply("Usage: /find <username or user ID>")
+        return
     entries = load_history_entries()
     hits = []
     for e in entries:
         name = (e.get("username") or "").lower()
         uid = str(e.get("user_id") or "")
-        if q in name or uid.startswith(q):
+        if q in name or q in uid:
             hits.append(e)
     if not hits:
-        _tg_reply(f'🔍 No users matching "{query}"')
+        _tg_reply(f'🔍 No users matching "{raw}" '
+                  f'(searched {len(entries)} verified users by username or user ID)')
         return
-        shown = hits[:TG_FIND_LIMIT]
+    shown = hits[:TG_FIND_LIMIT]
     esc = html.escape
-    lines = [f'🔍 "{esc(query or "")}" — {len(hits)} match(es)' +
+    lines = [f'🔍 "{esc(raw)}" — {len(hits)} match(es)' +
              (f", showing {len(shown)}" if len(hits) > len(shown) else "")]
     for i, e in enumerate(shown, 1):
         when = datetime.fromtimestamp(e.get("ts", 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
