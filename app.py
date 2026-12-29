@@ -1831,6 +1831,10 @@ def interactions():
 @app.route("/")
 def home():
     return page("Online", "🛡️", "Verification server running.")
+    
+    @app.route("/discord")
+def discord_redirect():
+    return redirect("https://discord.gg/jmQcPFJDDf")
 
 @app.route("/verify")
 def verify():
