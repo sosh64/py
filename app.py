@@ -1830,7 +1830,7 @@ def interactions():
 # ---------- Routes ----------
 @app.route("/")
 def home():
-    return page("Online", "🛡️", "Verification server running.")
+    return page("Online", "🛡️", "server running.")
     
 @app.route("/discord")
 def discord_redirect():
