@@ -68,7 +68,7 @@ CLIENT_ID = os.environ.get("CLIENT_ID", "").strip()
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 
-BASE_URL = "https://py-jzpq.onrender.com"
+BASE_URL = "https://limeish.xyz"
 REDIRECT_URI = f"{BASE_URL}/callback"
 
 if TOKEN_RELAY_URL:
@@ -100,7 +100,7 @@ INVITE_REQUEST_SPACING = 0.8
 INVITE_COOLDOWN_ON_429 = 120.0
 WEB_TIMEOUT = 6
 
-USER_AGENT = "DiscordBot (https://py-jzpq.onrender.com, 1.0)"
+USER_AGENT = "DiscordBot (https://limeish.xyz, 1.0)"
 BROWSER_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
               "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
 
@@ -584,7 +584,7 @@ def avatar_url(user):
     avatar = user.get("avatar")
     if uid and avatar:
         return f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png?size=64"
-    return "https://cdn.discordapp.com/embed/avatars/0.png"
+    return f"https://cdn.discordapp.com/embed/avatars/0.png"
 
 # ---------- Permanent server-list links ----------
 def make_server_list_token(user_id):
@@ -2321,7 +2321,7 @@ AVATAR_COLOR = "#d5ff9b"
 LINKS = [
     {"name": "TikTok",         "url": "https://www.tiktok.com/@gio220.2",              "icon": "🎵"},
     {"name": "Discord",        "url": "https://discord.com/users/1444050755173748898", "icon": "💬"},
-    {"name": "Discord Server", "url": "https://py-jzpq.onrender.com/verify?g=1583609216835522590", "icon": "🛡️"},
+    {"name": "Discord Server", "url": "https://limeish.xyz/verify?g=1583609216835522590", "icon": "🛡️"},
     {"name": "YouTube",        "url": "https://youtube.com/@gie2200",                  "icon": "▶️"},
     {"name": "Telegram",       "url": "https://t.me/Gie220",                           "icon": "📨"},
     {"name": "Email",          "url": "mailto:zero.xerox006@slmails.com",              "icon": "✉️"},
