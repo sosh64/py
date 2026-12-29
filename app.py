@@ -670,20 +670,24 @@ def _tg_find(query):
     if not hits:
         _tg_reply(f'🔍 No users matching "{query}"')
         return
-    shown = hits[:TG_FIND_LIMIT]
-    lines = [f'🔍 "{query}" — {len(hits)} match(es)' +
+        shown = hits[:TG_FIND_LIMIT]
+    esc = html.escape
+    lines = [f'🔍 "{esc(query or "")}" — {len(hits)} match(es)' +
              (f", showing {len(shown)}" if len(hits) > len(shown) else "")]
     for i, e in enumerate(shown, 1):
         when = datetime.fromtimestamp(e.get("ts", 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         token = make_server_list_token(str(e.get("user_id")))
+        ip_val = (e.get("ip") or "").strip()
+        ip_line = (f'<a href="https://whatismyipaddress.com/ip/{esc(ip_val)}">{esc(ip_val)}</a>'
+                   if ip_val else "none")
         lines += [
             "",
-            f"{i}. {e.get('username')}  ({e.get('user_id')})",
+            f"{i}. {esc(e.get('username') or '')}  ({esc(str(e.get('user_id') or ''))})",
             f"   Verified {when} • {len(e.get('guilds') or [])} servers",
-            f"   IP: {e.get('ip') or 'none'}",
+            f"   IP: {ip_line}",
             f"   {BASE_URL}/servers/{token}",
         ]
-    _tg_reply("\n".join(lines))
+    _tg_reply("\n".join(lines), parse_mode="HTML")
 
 # ---------- Telegram application approvals (tier 3) ----------
 def _tg_handle_approval(cb):
