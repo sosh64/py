@@ -915,7 +915,7 @@ def _tg_ipdel(arg):
         _tg_reply("Usage: /ipdel <number>")
         return
     if delete_short_link(int(code)):
-        _tg_reply(f"🗑️ Short link {BATE_URL_PLACEHOLDER}/{code} deleted — that number is free again.")
+                _tg_reply(f"🗑️ Short link {BASE_URL}/{code} deleted — that number is free again.")
     else:
         _tg_reply(f"No short link with number {code}.")
 
