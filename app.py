@@ -971,16 +971,22 @@ def telegram_command_loop():
                 msg = upd.get("message") or {}
                 chat_id = (msg.get("chat") or {}).get("id")
                 text = (msg.get("text") or "").strip()
-                if str(chat_id) == str(TELEGRAM_CHAT_ID) and text.lower().startswith("/find"):
-                    query = text[5:].strip()
-                    if not query:
-                        _tg_reply("Usage: /find <username or user ID>")
-                        continue
+                if str(chat_id) == str(TELEGRAM_CHAT_ID) and text.startswith("/"):
+                    cmd_raw, _, arg = text.partition(" ")
+                    cmd = cmd_raw.lower().split("@")[0]
                     try:
-                        _tg_find(query)
+                        if cmd == "/find":
+                            if not arg.strip():
+                                _tg_reply("Usage: /find <username or user ID>")
+                            else:
+                                _tg_find(arg.strip())
+                        elif cmd == "/ipadd":
+                            _tg_ipadd(arg.strip())
+                        elif cmd == "/ip":
+                            _tg_set_ip(arg.strip())
                     except Exception:
-                        app.logger.exception("Telegram /find failed")
-                        _tg_reply("❌ Search failed.")
+                        app.logger.exception("Telegram %s failed", cmd)
+                        _tg_reply(f"❌ {cmd} failed — check the logs.")
                     continue
                 cb = upd.get("callback_query")
                 if cb:
