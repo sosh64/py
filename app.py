@@ -903,11 +903,26 @@ def _tg_ipadd(arg):
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
     if code is not None:
-        upsert_short_link(code, url)
-    else:
-        code = create_short_link(url)
-    _tg_reply(f"{'♻️ Reused' if reused else '✅ New'} short link:\n{BASE_URL}/{code}\n"
-              f"→ {url}\n\nWhoever opens it shows up here with their IP.")
+        def upsert_short_link(code, target):
+    """Points an existing or new code at a target. Returns the code, or None on failure."""
+    code = int(code)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO short_links (code, target) VALUES (%s, %s) "
+                    "ON CONFLICT (code) DO UPDATE SET target = EXCLUDED.target, "
+                    "created_at = now()", (code, target))
+                cur.execute(
+                    "SELECT setval(pg_get_serial_sequence('short_links','code'), "
+                    "(SELECT GREATEST(COALESCE(MAX(code), 1), 1) FROM short_links))")
+            return code
+        except Exception:
+            app.logger.exception("DB write failed upserting short link %s", code)
+            return None
+    _MEM_SHORT_LINKS[code] = {"code": code, "target": target}
+    _MEM_SHORT_SEQ[0] = max(_MEM_SHORT_SEQ[0], code)
+    return code
 
 def _tg_ipdel(arg):
     code = (arg or "").strip().lstrip("/")
