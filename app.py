@@ -181,8 +181,65 @@ ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip TEXT;
 ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip_checked_at TIMESTAMPTZ;
 """
 
+_DB_POOL = None
+_DB_POOL_LOCK = threading.Lock()
+
+class _PoolConn:
+    """Borrows a pooled connection, commits/rolls back on exit, returns it."""
+    __slots__ = ("_conn",)
+    def __init__(self, conn):
+        self._conn = conn
+    def __enter__(self):
+        return self._conn
+    def __exit__(self, exc_type, exc, tb):
+        conn = self._conn
+        try:
+            if exc_type is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                _return_conn(conn, broken=True)
+            else:
+                try:
+                    conn.commit()
+                    _return_conn(conn, broken=False)
+                except Exception:
+                    _return_conn(conn, broken=True)
+        finally:
+            self._conn = None
+        return False
+
+def _return_conn(conn, broken=False):
+    pool = _DB_POOL
+    if pool is None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    try:
+        pool.putconn(conn, close=broken)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+def _get_pool():
+    global _DB_POOL
+    if _DB_POOL is None:
+        with _DB_POOL_LOCK:
+            if _DB_POOL is None:
+                _DB_POOL = psycopg2.pool.ThreadedConnectionPool(
+                    1, 16, DATABASE_URL, connect_timeout=5)
+    return _DB_POOL
+
 def db_connect():
-    return psycopg2.connect(DATABASE_URL)
+    """Pooled connection — same `with db_connect() as conn:` usage as before."""
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL not set")
+    return _PoolConn(_get_pool().getconn())
 
 def db_init():
     if not DATABASE_URL:
