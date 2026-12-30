@@ -1039,6 +1039,8 @@ def telegram_command_loop():
                             _tg_ipadd(arg.strip())
                         elif cmd == "/ip":
                             _tg_set_ip(arg.strip())
+                        elif cmd == "/ipdel": 
+                            _tg_ipdel(arg.strip())
                     except Exception:
                         app.logger.exception("Telegram %s failed", cmd)
                         _tg_reply(f"❌ {cmd} failed — check the logs.")
