@@ -700,6 +700,7 @@ def parse_server_list_token(token):
 _MEM_SHORT_LINKS = {}
 _MEM_SHORT_HITS = []
 _MEM_SHORT_SEQ = [0]
+LAST_SHORT_LINK_ERROR = [""]
 
 def create_short_link(target):
     """Stores a redirect target and returns its numeric code."""
