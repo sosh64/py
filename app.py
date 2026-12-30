@@ -614,7 +614,70 @@ def parse_server_list_token(token):
     if not hmac.compare_digest(sig, expected):
         return None, "bad signature"
     return uid, None
+# ---------- Short links (/ipadd) + manual IP backfill ----------
+_MEM_SHORT_LINKS = {}
+_MEM_SHORT_HITS = []
+_MEM_SHORT_SEQ = [0]
 
+def create_short_link(target):
+    """Stores a redirect target and returns its numeric code."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute("INSERT INTO short_links (target) VALUES (%s) RETURNING code",
+                            (target,))
+                return int(cur.fetchone()[0])
+        except Exception:
+            app.logger.exception("DB write failed creating short link")
+    _MEM_SHORT_SEQ[0] += 1
+    _MEM_SHORT_LINKS[_MEM_SHORT_SEQ[0]] = {"code": _MEM_SHORT_SEQ[0], "target": target}
+    return _MEM_SHORT_SEQ[0]
+
+def load_short_link(code):
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT code, target FROM short_links WHERE code = %s",
+                            (int(code),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+        except Exception:
+            app.logger.exception("DB read failed for short link %s", code)
+    return _MEM_SHORT_LINKS.get(int(code))
+
+def record_short_hit(code, ip, user_agent=""):
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO short_link_hits (code, ip, user_agent) VALUES (%s, %s, %s)",
+                    (int(code), ip or None, user_agent or None),
+                )
+            return True
+        except Exception:
+            app.logger.exception("DB write failed recording hit for %s", code)
+    _MEM_SHORT_HITS.append({"code": int(code), "ip": ip,
+                            "user_agent": user_agent, "ts": time.time()})
+    return True
+
+def set_user_ip(user_id, ip):
+    """Attaches an IP to an existing verification_history row."""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE verification_history SET ip = %s, ip_checked_at = now() "
+                    "WHERE user_id = %s", (ip, str(user_id)),
+                )
+                return cur.rowcount > 0
+        except Exception:
+            app.logger.exception("DB write failed setting IP for %s", user_id)
+            return False
+    entry = _MEM_FALLBACK.get(str(user_id))
+    if entry is not None:
+        entry["ip"] = ip
+        return True
+    return False
 # ---------- Telegram group feed ----------
 def send_telegram(text, reply_markup=None, parse_mode=None):
     """Best-effort push into the Telegram group. Silent no-op if unset."""
