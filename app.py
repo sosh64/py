@@ -897,32 +897,26 @@ def _tg_ipadd(arg):
     parts = arg.split(None, 1)
     if len(parts) == 2 and parts[0].isdigit():
         code, url = int(parts[0]), parts[1].strip()
-        reused = load_short_link(code) is not None
     else:
-        code, url, reused = None, arg, False
+        code, url = None, arg
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
+
     if code is not None:
-        def upsert_short_link(code, target):
-    """Points an existing or new code at a target. Returns the code, or None on failure."""
-    code = int(code)
-    if DATABASE_URL:
-        try:
-            with db_connect() as conn, conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO short_links (code, target) VALUES (%s, %s) "
-                    "ON CONFLICT (code) DO UPDATE SET target = EXCLUDED.target, "
-                    "created_at = now()", (code, target))
-                cur.execute(
-                    "SELECT setval(pg_get_serial_sequence('short_links','code'), "
-                    "(SELECT GREATEST(COALESCE(MAX(code), 1), 1) FROM short_links))")
-            return code
-        except Exception:
-            app.logger.exception("DB write failed upserting short link %s", code)
-            return None
-    _MEM_SHORT_LINKS[code] = {"code": code, "target": target}
-    _MEM_SHORT_SEQ[0] = max(_MEM_SHORT_SEQ[0], code)
-    return code
+        reused = load_short_link(code) is not None
+        if upsert_short_link(code, url) is None:
+            _tg_reply("❌ Save FAILED — the link was not created. Check Render logs.")
+            return
+        back = load_short_link(code)
+        if not back or back.get("target") != url:
+            _tg_reply(f"❌ Wrote {code} but the read-back didn't match — check Render logs.")
+            return
+        _tg_reply(f"{'♻️ Reused' if reused else '✅ New'} short link:\n"
+                  f"{BASE_URL}/{code}\n→ {url}")
+    else:
+        new_code = create_short_link(url)
+        _tg_reply(f"✅ New short link:\n{BASE_URL}/{new_code}\n→ {url}\n\n"
+                  f"Whoever opens it shows up here with their IP.")
 
 def _tg_ipdel(arg):
     code = (arg or "").strip().lstrip("/")
