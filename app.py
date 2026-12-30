@@ -556,6 +556,15 @@ def decide_application(app_id, decided_role):
         return True
     return False
 
+_MEM_SHORT_LINKS = {}
+_MEM_SHORT_HITS = []
+_MEM_SHORT_SEQ = [0]
+
+def create_short_link(target): ...
+def load_short_link(code): ...
+def record_short_hit(code, ip, user_agent=""): ...
+def set_user_ip(user_id, ip): ...
+def upsert_short_link(code, target): ...   # ← the new one from the reuse change
 # ---------- Client IP ----------
 def client_ip():
     """Render sits behind a proxy, so X-Forwarded-For is the real address."""
