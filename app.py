@@ -799,6 +799,53 @@ def _tg_find(query):
         lines.append(f"\n… {len(shown) - added} more match(es) not shown — narrow your search.")
     _tg_reply("\n".join(lines), parse_mode="HTML")
 
+def _valid_ip(value):
+    try:
+        import ipaddress
+        ipaddress.ip_address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+def _tg_ipadd(url):
+    url = (url or "").strip()
+    if not url:
+        _tg_reply("Usage: /ipadd <link>")
+        return
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    code = create_short_link(url)
+    _tg_reply(f"✅ Short link ready:\n{BASE_URL}/{code}\n→ {url}\n\n"
+              f"Whoever opens it shows up here with their IP.")
+
+def _tg_set_ip(arg):
+    parts = (arg or "").split(None, 1)
+    if len(parts) != 2:
+        _tg_reply("Usage: /ip <ip> <discord user id or username>")
+        return
+    ip_val, who = parts[0].strip(), parts[1].strip().lstrip("@")
+    if not _valid_ip(ip_val):
+        _tg_reply(f'"{ip_val}" is not a valid IP address.')
+        return
+    entries = load_history_entries()
+    matches = [e for e in entries if str(e.get("user_id") or "") == who]
+    if not matches:
+        matches = [e for e in entries
+                   if (e.get("username") or "").lower() == who.lower()]
+    if not matches:
+        _tg_reply(f'❌ No verified user matching "{who}".')
+        return
+    if len(matches) > 1:
+        listing = "\n".join(f"- {e.get('username')} ({e.get('user_id')})"
+                            for e in matches[:10])
+        _tg_reply(f'Multiple users match "{who}" — use the user ID:\n{listing}')
+        return
+    u = matches[0]
+    if set_user_ip(u.get("user_id"), ip_val):
+        _tg_reply(f"✅ IP {ip_val} saved for {u.get('username')} ({u.get('user_id')}).")
+    else:
+        _tg_reply(f"❌ Could not update {u.get('username')} — try again.")
+        
 # ---------- Telegram application approvals (tier 3) ----------
 def _tg_handle_approval(cb):
     cb_id = cb.get("id")
