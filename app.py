@@ -172,6 +172,18 @@ CREATE TABLE IF NOT EXISTS applications (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     decided_at  TIMESTAMPTZ
 );
+CREATE TABLE IF NOT EXISTS short_links (
+    code        BIGSERIAL PRIMARY KEY,
+    target      TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS short_link_hits (
+    id          BIGSERIAL PRIMARY KEY,
+    code        BIGINT NOT NULL,
+    ip          TEXT,
+    user_agent  TEXT,
+    hit_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 # Brings an existing table (created before IP logging) up to date on boot.
