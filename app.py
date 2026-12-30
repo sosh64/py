@@ -610,7 +610,33 @@ def create_short_link(target): ...
 def load_short_link(code): ...
 def record_short_hit(code, ip, user_agent=""): ...
 def set_user_ip(user_id, ip): ...
-def upsert_short_link(code, target): ...   # ← the new one from the reuse change
+def upsert_short_link(code, target):
+    """Points an existing or new code at a target. Returns the code, or None on failure."""
+    code = int(code)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO short_links (code, target) VALUES (%s, %s) "
+                    "ON CONFLICT (code) DO UPDATE SET target = EXCLUDED.target, "
+                    "created_at = now()", (code, target))
+        except Exception as exc:
+            app.logger.exception("DB write failed upserting short link %s", code)
+            LAST_SHORT_LINK_ERROR[0] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            return None
+        # keep auto-numbering ahead of hand-picked codes — harmless if it fails
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT setval(pg_get_serial_sequence('short_links','code'), "
+                    "GREATEST(COALESCE(MAX(code), 0), 1)) FROM short_links")
+        except Exception:
+            app.logger.exception("setval sync for short_links failed (non-fatal)")
+        LAST_SHORT_LINK_ERROR[0] = ""
+        return code
+    _MEM_SHORT_LINKS[code] = {"code": code, "target": target}
+    _MEM_SHORT_SEQ[0] = max(_MEM_SHORT_SEQ[0], code)
+    return code
 def delete_short_link(code):
     """Deletes a short link and its hits. Returns True if a link was removed."""
     code = int(code)
