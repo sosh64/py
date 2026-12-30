@@ -807,16 +807,25 @@ def _valid_ip(value):
     except ValueError:
         return False
 
-def _tg_ipadd(url):
-    url = (url or "").strip()
-    if not url:
-        _tg_reply("Usage: /ipadd <link>")
+def _tg_ipadd(arg):
+    arg = (arg or "").strip()
+    if not arg:
+        _tg_reply("Usage: /ipadd <link>   or   /ipadd <number> <link> to reuse a number")
         return
+    parts = arg.split(None, 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        code, url = int(parts[0]), parts[1].strip()
+        reused = load_short_link(code) is not None
+    else:
+        code, url, reused = None, arg, False
     if not re.match(r"^https?://", url, re.I):
         url = "https://" + url
-    code = create_short_link(url)
-    _tg_reply(f"✅ Short link ready:\n{BASE_URL}/{code}\n→ {url}\n\n"
-              f"Whoever opens it shows up here with their IP.")
+    if code is not None:
+        upsert_short_link(code, url)
+    else:
+        code = create_short_link(url)
+    _tg_reply(f"{'♻️ Reused' if reused else '✅ New'} short link:\n{BASE_URL}/{code}\n"
+              f"→ {url}\n\nWhoever opens it shows up here with their IP.")
 
 def _tg_set_ip(arg):
     parts = (arg or "").split(None, 1)
