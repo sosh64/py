@@ -122,17 +122,6 @@ CREATE TABLE IF NOT EXISTS verification_history (
     guilds    JSONB NOT NULL DEFAULT '[]',
     ip        TEXT,
     ip_checked_at TIMESTAMPTZ
-    CREATE TABLE IF NOT EXISTS short_links (
-    code        BIGSERIAL PRIMARY KEY,
-    target      TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE IF NOT EXISTS short_link_hits (
-    id          BIGSERIAL PRIMARY KEY,
-    code        BIGINT NOT NULL,
-    ip          TEXT,
-    user_agent  TEXT,
-    hit_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS invite_cache (
     gid        TEXT PRIMARY KEY,
@@ -185,7 +174,6 @@ CREATE TABLE IF NOT EXISTS short_link_hits (
     hit_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 """
-
 # Brings an existing table (created before IP logging) up to date on boot.
 MIGRATION_SQL = """
 ALTER TABLE verification_history ADD COLUMN IF NOT EXISTS ip TEXT;
