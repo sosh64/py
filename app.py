@@ -863,6 +863,16 @@ def _tg_ipadd(arg):
     _tg_reply(f"{'♻️ Reused' if reused else '✅ New'} short link:\n{BASE_URL}/{code}\n"
               f"→ {url}\n\nWhoever opens it shows up here with their IP.")
 
+def _tg_ipdel(arg):
+    code = (arg or "").strip().lstrip("/")
+    if not code.isdigit():
+        _tg_reply("Usage: /ipdel <number>")
+        return
+    if delete_short_link(int(code)):
+        _tg_reply(f"🗑️ Short link {BATE_URL_PLACEHOLDER}/{code} deleted — that number is free again.")
+    else:
+        _tg_reply(f"No short link with number {code}.")
+
 def _tg_set_ip(arg):
     parts = (arg or "").split(None, 1)
     if len(parts) != 2:
