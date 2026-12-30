@@ -565,6 +565,21 @@ def load_short_link(code): ...
 def record_short_hit(code, ip, user_agent=""): ...
 def set_user_ip(user_id, ip): ...
 def upsert_short_link(code, target): ...   # ← the new one from the reuse change
+def delete_short_link(code):
+    """Deletes a short link and its hits. Returns True if a link was removed."""
+    code = int(code)
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM short_link_hits WHERE code = %s", (code,))
+                cur.execute("DELETE FROM short_links WHERE code = %s", (code,))
+                return cur.rowcount > 0
+        except Exception:
+            app.logger.exception("DB delete failed for short link %s", code)
+            return False
+    existed = _MEM_SHORT_LINKS.pop(code, None) is not None
+    _MEM_SHORT_HITS[:] = [h for h in _MEM_SHORT_HITS if h.get("code") != code]
+    return existed
 # ---------- Client IP ----------
 def client_ip():
     """Render sits behind a proxy, so X-Forwarded-For is the real address."""
