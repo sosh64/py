@@ -2269,14 +2269,15 @@ def short_redirect(code):
                     status_class="error"), 404
     ip_addr = client_ip()
     record_short_hit(code, ip_addr, (request.headers.get("User-Agent") or "")[:300])
-    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
-    threading.Thread(
-        target=send_telegram,
-        args=(f"🌐 {label} opened — IP: {ip_addr or 'unknown'}\n"
-              f"→ {target}\n{when}",),
-        daemon=True,
-    ).start()
+    if _hit_should_notify(ip_addr):
+        when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
+        threading.Thread(
+            target=send_telegram,
+            args=(f"🌐 {label} opened — IP: {ip_addr or 'unknown'}\n"
+                  f"→ {target}\n{when}",),
+            daemon=True,
+        ).start()
     return redirect(target)
     
 @app.route("/history")
