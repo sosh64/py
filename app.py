@@ -2398,7 +2398,7 @@ def _notify():
                   f"→ {target}\n{when}")
 
 threading.Thread(target=_notify, daemon=True).start()
-    return redirect(target)
+return redirect(target)
     
 @app.route("/history")
 def history_page():
