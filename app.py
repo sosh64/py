@@ -2434,9 +2434,7 @@ def ip_page(user_id):
         body = (f'<pre style="font-size:22px;font-family:monospace;background:#1e1f22;'
                 f'padding:14px;border-radius:8px;overflow-x:auto">{html.escape(ip_value)}</pre>')
     else:
-        body = ('<p class="warning">No IP stored — either this user verified before IP '
-                'logging was added, or it was purged after '
-                f'{IP_RETENTION_DAYS} days.</p>')
+        body = ('<p class="warning">No IP stored')
     return page(f"IP — {name}", "🌐", "", extra=body, status_class="success")
 
 @app.route("/regen/<user_id>")
