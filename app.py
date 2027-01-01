@@ -930,7 +930,7 @@ def _tg_ipadd(arg):
         url = "https://" + url
 
     if code is not None:
-        reused = load_short_link(code) is not None
+        reused = load_short_link(code) is not None or code in RESERVED_SHORT_CODES
         if upsert_short_link(code, url) is None:
             _tg_reply("❌ Save FAILED — the link was not created.\n"
                       f"Reason: {LAST_SHORT_LINK_ERROR[0] or 'see Render logs'}")
