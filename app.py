@@ -2804,5 +2804,7 @@ def _start_background_tasks():
 
 _start_background_tasks()
 
+notify_deploy_once()
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
