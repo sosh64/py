@@ -2369,12 +2369,13 @@ def short_redirect(code):
     if _hit_should_notify(ip_addr):
         when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
-        threading.Thread(
-            target=send_telegram,
-            args=(f"🌐 {label} opened — IP: {ip_addr or 'unknown'}\n"
-                  f"→ {target}\n{when}",),
-            daemon=True,
-        ).start()
+
+        def _notify():
+            shown_ip = ip_display(ip_addr) or "unknown"
+            send_telegram(f"🌐 {label} opened — IP: {shown_ip}\n"
+                          f"→ {target}\n{when}")
+
+        threading.Thread(target=_notify, daemon=True).start()
     return redirect(target)
     
 @app.route("/history")
