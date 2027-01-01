@@ -1022,6 +1022,39 @@ def _tg_set_ip(arg):
     else:
         _tg_reply(f"❌ Could not update {u.get('username')} — try again.")
         
+_LAST_DEPLOY_SEEN = [""]
+
+def notify_deploy_once():
+    """Pings Telegram when the deployed commit differs from the last announced one."""
+    commit = (os.environ.get("RENDER_GIT_COMMIT") or "").strip()
+    if not commit or commit == _LAST_DEPLOY_SEEN[0]:
+        return
+    prev = ""
+    if DATABASE_URL:
+        try:
+            with db_connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT commit_sha FROM deploy_state WHERE id = 1")
+                row = cur.fetchone()
+                prev = (row[0] if row else "") or ""
+                if prev != commit:
+                    cur.execute(
+                        "INSERT INTO deploy_state (id, commit_sha, notified_at) "
+                        "VALUES (1, %s, now()) ON CONFLICT (id) DO UPDATE "
+                        "SET commit_sha = EXCLUDED.commit_sha, notified_at = now()",
+                        (commit,))
+        except Exception:
+            app.logger.exception("deploy_state check failed")
+            prev = ""   # unknown → fall through and announce
+    _LAST_DEPLOY_SEEN[0] = commit
+    if prev == commit:
+        return
+    when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    threading.Thread(
+        target=send_telegram,
+        args=(f"🚀 New deploy live\nCommit: {commit[:7]}\n{when}",),
+        daemon=True,
+    ).start()
+
 # ---------- Telegram application approvals (tier 3) ----------
 def _tg_handle_approval(cb):
     cb_id = cb.get("id")
