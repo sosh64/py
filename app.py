@@ -1042,7 +1042,7 @@ def _tg_ipadd(arg):
         _tg_reply(f"{'♻️ Reused' if reused else '✅ New'} short link:\n"
                   f"{BASE_URL}/{code}\n→ {url}")
     else:
-                new_code = create_short_link(url)
+        new_code = create_short_link(url)
         if not new_code:
             _tg_reply("❌ Save FAILED — the link was not created. Check Render logs.")
             return
