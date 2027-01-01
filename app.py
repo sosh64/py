@@ -1051,7 +1051,7 @@ def notify_deploy_once():
     when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     threading.Thread(
         target=send_telegram,
-        args=(f"🚀 New deploy live\nCommit: {commit[:7]}\n{when}",),
+        args=(f" New deploy live\nCommit: {commit[:7]}\n{when}",),
         daemon=True,
     ).start()
 
