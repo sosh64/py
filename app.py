@@ -174,6 +174,11 @@ CREATE TABLE IF NOT EXISTS short_link_hits (
     user_agent  TEXT,
     hit_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS deploy_state (
+    id          INTEGER PRIMARY KEY DEFAULT 1,
+    commit_sha  TEXT NOT NULL,
+    notified_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 # Brings an existing table (created before IP logging) up to date on boot.
 MIGRATION_SQL = """
