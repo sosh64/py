@@ -684,27 +684,30 @@ def ip_display(ip_value):
     return f"{ip_value} (fraudulent ip)" if ip_is_fraudulent(ip_value) else ip_value
 
 def create_short_link(target):
-    """Stores a redirect target, filling reserved codes 1-5 first, then max+1."""
+    """Picks the lowest free reserved code (1-5), else max+1. Never uses a serial."""
     if DATABASE_URL:
-        try:
-            with db_connect() as conn, conn.cursor() as cur:
-                cur.execute("SELECT code FROM short_links")
-                taken = {int(r[0]) for r in cur.fetchall()}
-                free = sorted(c for c in RESERVED_SHORT_CODES if c not in taken)
-                code = free[0] if free else (max(taken) + 1 if taken else 1)
-                cur.execute("INSERT INTO short_links (code, target) VALUES (%s, %s)",
-                            (code, target))
-                return code
-        except Exception:
-            app.logger.exception("DB write failed creating short link")
-    for c in sorted(RESERVED_SHORT_CODES):
-        if c not in _MEM_SHORT_LINKS:
-            _MEM_SHORT_LINKS[c] = {"code": c, "target": target}
-            _MEM_SHORT_SEQ[0] = max(_MEM_SHORT_SEQ[0], c)
-            return c
-    _MEM_SHORT_SEQ[0] += 1
-    _MEM_SHORT_LINKS[_MEM_SHORT_SEQ[0]] = {"code": _MEM_SHORT_SEQ[0], "target": target}
-    return _MEM_SHORT_SEQ[0]
+        for attempt in range(3):
+            try:
+                with db_connect() as conn, conn.cursor() as cur:
+                    cur.execute("SELECT code FROM short_links")
+                    taken = {int(r[0]) for r in cur.fetchall()}
+                    free = sorted(c for c in RESERVED_SHORT_CODES if c not in taken)
+                    code = free[0] if free else ((max(taken) + 1) if taken else 1)
+                    cur.execute(
+                        "INSERT INTO short_links (code, target) VALUES (%s, %s) "
+                        "ON CONFLICT (code) DO NOTHING",
+                        (code, target))
+                    if cur.rowcount:
+                        app.logger.info("create_short_link chose code %s", code)
+                        return int(code)
+            except Exception:
+                app.logger.exception("DB write failed creating short link")
+        return None
+    taken = set(_MEM_SHORT_LINKS.keys())
+    free = sorted(c for c in RESERVED_SHORT_CODES if c not in taken)
+    code = free[0] if free else ((max(taken) + 1) if taken else 1)
+    _MEM_SHORT_LINKS[code] = {"code": code, "target": target}
+    return code
     
 def load_short_link(code): ...
 def record_short_hit(code, ip, user_agent=""): ...
