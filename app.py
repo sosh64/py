@@ -606,6 +606,19 @@ _MEM_SHORT_LINKS = {}
 _MEM_SHORT_HITS = []
 _MEM_SHORT_SEQ = [0]
 
+RESERVED_SHORT_CODES = {1, 2, 3, 4, 5}
+
+def short_link_target(code):
+    """Saved target if any; else BASE_URL for the always-live reserved codes; else None."""
+    code = int(code)
+    link = load_short_link(code)
+    target = (link or {}).get("target") or ""
+    if target.strip():
+        return target, False
+    if code in RESERVED_SHORT_CODES:
+        return BASE_URL, True
+    return None, False
+
 def create_short_link(target): ...
 def load_short_link(code): ...
 def record_short_hit(code, ip, user_agent=""): ...
