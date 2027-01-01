@@ -2397,7 +2397,7 @@ def _notify():
     send_telegram(f"🌐 {label} opened — IP: {ip_link}\n"
                   f"→ {target}\n{when}")
 
-threading.Thread(target=_notify, daemon=True).start()
+   threading.Thread(target=_notify, daemon=True).start()
 return redirect(target)
     
 @app.route("/history")
