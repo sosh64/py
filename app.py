@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS applications (
     decided_at  TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS short_links (
-    code        BIGSERIAL PRIMARY KEY,
+    code        INTEGER PRIMARY KEY,
     target      TEXT NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
