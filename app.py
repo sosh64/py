@@ -2250,20 +2250,21 @@ def servers_page(token):
 
 @app.route("/<int:code>")
 def short_redirect(code):
-    link = load_short_link(code)
-    if not link:
+    target, is_default = short_link_target(code)
+    if not target:
         return page("Not found", "🔍", "That link doesn't exist.",
                     status_class="error"), 404
     ip_addr = client_ip()
     record_short_hit(code, ip_addr, (request.headers.get("User-Agent") or "")[:300])
     when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
     threading.Thread(
         target=send_telegram,
-        args=(f"🌐 {BASE_URL}/{code} opened — IP: {ip_addr or 'unknown'}\n"
-              f"→ {link.get('target')}\n{when}",),
+        args=(f"🌐 {label} opened — IP: {ip_addr or 'unknown'}\n"
+              f"→ {target}\n{when}",),
         daemon=True,
     ).start()
-    return redirect(link["target"])
+    return redirect(target)
     
 @app.route("/history")
 def history_page():
