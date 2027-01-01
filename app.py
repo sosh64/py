@@ -2391,12 +2391,11 @@ def short_redirect(code):
         when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
 
-        def _notify():
+def _notify():
     shown_ip = ip_display(ip_addr) or "unknown"
     ip_link = f"[{shown_ip}](https://whatismyipaddress.com{shown_ip})" if shown_ip != "unknown" else "unknown"
     send_telegram(f"🌐 {label} opened — IP: {ip_link}\n"
                   f"→ {target}\n{when}")
-
 
         threading.Thread(target=_notify, daemon=True).start()
     return redirect(target)
