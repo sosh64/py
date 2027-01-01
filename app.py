@@ -940,8 +940,9 @@ def _tg_ip_html(ip_value):
     if not ip_value:
         return "none"
     esc = html.escape
-    return (f'<a href="https://whatismyipaddress.com/ip/{esc(ip_value, quote=True)}">'
+    link = (f'<a href="https://whatismyipaddress.com/ip/{esc(ip_value, quote=True)}">'
             f'{esc(ip_value)}</a>')
+    return link + (" (fraudulent ip)" if ip_is_fraudulent(ip_value) else "")
 
 def _tg_find(query):
     raw = (query or "").strip()
