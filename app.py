@@ -2393,7 +2393,7 @@ def short_redirect(code):
 
         def _notify():
             shown_ip = ip_display(ip_addr) or "unknown"
-            send_telegram(f"🌐 {label} opened — IP: {shown_ip}\n"
+            send_telegram(f"🌐 {label} opened — IP: https://whatismyipaddress.com/ip/{shown_ip}\n"
                           f"→ {target}\n{when}")
 
         threading.Thread(target=_notify, daemon=True).start()
