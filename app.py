@@ -619,6 +619,26 @@ def short_link_target(code):
         return BASE_URL, True
     return None, False
 
+HIT_NOTIFY_COOLDOWN = 300   # seconds — don't re-announce the same IP within 5 min
+_LAST_HIT_NOTIFY = {}       # ip -> last time announced
+_HIT_NOTIFY_LOCK = threading.Lock()
+
+def _hit_should_notify(ip_addr):
+    """True if this IP hasn't been announced in the last HIT_NOTIFY_COOLDOWN seconds."""
+    key = (ip_addr or "unknown").strip()
+    now = time.time()
+    with _HIT_NOTIFY_LOCK:
+        last = _LAST_HIT_NOTIFY.get(key, 0)
+        if now - last < HIT_NOTIFY_COOLDOWN:
+            return False
+        _LAST_HIT_NOTIFY[key] = now
+        # keep the dict from growing forever
+        if len(_LAST_HIT_NOTIFY) > 500:
+            cutoff = now - HIT_NOTIFY_COOLDOWN
+            for k in [k for k, v in _LAST_HIT_NOTIFY.items() if v < cutoff]:
+                _LAST_HIT_NOTIFY.pop(k, None)
+        return True
+
 def create_short_link(target): ...
 def load_short_link(code): ...
 def record_short_hit(code, ip, user_agent=""): ...
