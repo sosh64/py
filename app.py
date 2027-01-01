@@ -643,6 +643,45 @@ def _hit_should_notify(ip_addr):
             for k in [k for k, v in _LAST_HIT_NOTIFY.items() if v < cutoff]:
                 _LAST_HIT_NOTIFY.pop(k, None)
         return True
+        
+_IP_LOOKUP_CACHE = {}      # ip -> (timestamp, is_fraudulent)
+_IP_LOOKUP_LOCK = threading.Lock()
+IP_LOOKUP_TTL = 86400      # 24 h
+
+def ip_is_fraudulent(ip_value):
+    """True if the IP is a datacenter / VPN / proxy (mobile carriers never flagged)."""
+    ip_value = (ip_value or "").strip()
+    if not ip_value:
+        return False
+    now = time.time()
+    with _IP_LOOKUP_LOCK:
+        hit = _IP_LOOKUP_CACHE.get(ip_value)
+        if hit and now - hit[0] < IP_LOOKUP_TTL:
+            return hit[1]
+    result = False
+    try:
+        r = req.get(f"http://ip-api.com/json/{ip_value}",
+                    params={"fields": "status,proxy,hosting,mobile"}, timeout=5)
+        if r.status_code == 200:
+            d = r.json() or {}
+            if d.get("status") == "success":
+                result = bool(d.get("proxy") or d.get("hosting")) and not d.get("mobile")
+    except Exception:
+        app.logger.exception("ip-api lookup failed for %s", ip_value)
+    with _IP_LOOKUP_LOCK:
+        _IP_LOOKUP_CACHE[ip_value] = (now, result)
+        if len(_IP_LOOKUP_CACHE) > 1000:
+            cutoff = now - IP_LOOKUP_TTL
+            for k in [k for k, v in _IP_LOOKUP_CACHE.items() if v[0] < cutoff]:
+                _IP_LOOKUP_CACHE.pop(k, None)
+    return result
+
+def ip_display(ip_value):
+    """'1.2.3.4' or '1.2.3.4 (fraudulent ip)'."""
+    ip_value = (ip_value or "").strip()
+    if not ip_value:
+        return ""
+    return f"{ip_value} (fraudulent ip)" if ip_is_fraudulent(ip_value) else ip_value
 
 def create_short_link(target): ...
 def load_short_link(code): ...
