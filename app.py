@@ -2387,23 +2387,14 @@ def short_redirect(code):
                     status_class="error"), 404
     ip_addr = client_ip()
     record_short_hit(code, ip_addr, (request.headers.get("User-Agent") or "")[:300])
-        if _hit_should_notify(ip_addr):
+    if _hit_should_notify(ip_addr):
         when = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         label = f"{BASE_URL}/{code}" + (" (default)" if is_default else "")
 
         def _notify():
             shown_ip = ip_display(ip_addr) or "unknown"
-            if shown_ip != "unknown":
-                ip_link = ('<a href="https://whatismyipaddress.com/ip/'
-                           + html.escape(shown_ip) + '">'
-                           + html.escape(shown_ip) + '</a>')
-            else:
-                ip_link = "unknown"
-            send_telegram(
-                f"🌐 {html.escape(label)} opened — IP: {ip_link}\n"
-                f"→ {html.escape(target)}\n{when}",
-                parse_mode="HTML",
-            )
+            send_telegram(f"🌐 {label} opened — IP: {shown_ip}\n"
+                          f"→ {target}\n{when}")
 
         threading.Thread(target=_notify, daemon=True).start()
     return redirect(target)
